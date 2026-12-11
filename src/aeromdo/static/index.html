@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AeroMDO Copilot — SAE AeroDesign</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("aeromdo-theme");
+        if (saved === "dark" || (!saved && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+          document.documentElement.setAttribute("data-theme", "dark");
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 28 20" fill="none" aria-hidden="true">
+          <path d="M2 14.5C7.2 7.2 14.4 4.2 26 6.2C18.8 9.2 11.8 11.8 2 14.5Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+          <path d="M8.5 11.4L10.8 16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1 class="brand-title">AeroMDO Copilot</h1>
+            <span class="tag">SAE AeroDesign</span>
+          </div>
+          <p class="brand-subtitle">Simulação acoplada, Surrogate XGBoost e RAG técnico</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <div class="health-strip" aria-label="Status dos serviços">
+          <span class="status-item" id="status-api" title="Estado da API FastAPI">
+            <span class="status-dot" data-state="loading"></span>
+            <span>API</span>
+          </span>
+          <span class="status-item" id="status-db" title="Base histórica MDO (SQLite)">
+            <span class="status-dot" data-state="loading"></span>
+            <span>Banco MDO</span>
+          </span>
+          <span class="status-item" id="status-surrogate" title="Metamodelo XGBoost">
+            <span class="status-dot" data-state="loading"></span>
+            <span>Surrogate</span>
+          </span>
+        </div>
+
+        <div class="topbar-actions">
+          <a class="btn-ghost btn-sm" href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI</a>
+          <button type="button" class="btn-ghost btn-sm" id="theme-toggle" aria-label="Alternar tema claro e escuro">
+            <span id="theme-toggle-label">Escuro</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Modos de trabalho">
+      <button type="button" class="tab is-active" role="tab" id="tab-assistant" aria-selected="true" aria-controls="panel-assistant" data-tab="assistant">
+        Assistente
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-simulator" aria-selected="false" aria-controls="panel-simulator" data-tab="simulator">
+        Simulador &amp; Surrogate
+      </button>
+      <button type="button" class="tab" role="tab" id="tab-rag" aria-selected="false" aria-controls="panel-rag" data-tab="rag">
+        Documentação (RAG)
+      </button>
+    </nav>
+
+    <main class="main-content">
+      <!-- TAB 1: ASSISTENTE -->
+      <section class="tab-panel is-active" id="panel-assistant" role="tabpanel" aria-labelledby="tab-assistant">
+        <div class="panel-card assistant-card">
+          <div class="thread" id="chat-thread" aria-live="polite">
+            <div class="empty-state" id="chat-empty">
+              <div class="empty-heading">Consulte o banco MDO, rode simulações ou verifique requisitos do projeto</div>
+              <p class="empty-copy">
+                O roteador seleciona automaticamente entre consulta SQLite, predição XGBoost, simulador LLT, PSO multifidelidade ou busca com citações no Relatório 2026.
+              </p>
+              <div class="prompt-chips">
+                <button type="button" class="chip" data-prompt="Quais configurações de monoplano com envergadura menor que 3.0 m tiveram o maior PVOO no banco de dados?">
+                  Top monoplanos &lt; 3,0 m no banco
+                </button>
+                <button type="button" class="chip" data-prompt="Simule um monoplano com envergadura de 2.45 m, corda na raiz de 0.62 m e afilamento de 0.55.">
+                  Simular monoplano 2,45 m (LLT)
+                </button>
+                <button type="button" class="chip" data-prompt="Estime com o surrogate XGBoost um monoplano com b_asa=2.35, cr_asa=0.60 e x_cg=0.35.">
+                  Predição surrogate XGBoost
+                </button>
+                <button type="button" class="chip" data-prompt="Quais são os requisitos de margem estática e comprimento de pista de decolagem no Relatório 2026?">
+                  Requisitos de ME e decolagem (RAG)
+                </button>
+                <button type="button" class="chip" data-prompt="Rodar otimização PSO multifidelidade para arquitetura monoplano.">
+                  Otimização PSO multifidelidade
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <form class="composer" id="chat-form">
+            <label for="chat-input" class="sr-only">Mensagem para o agente</label>
+            <textarea
+              id="chat-input"
+              rows="3"
+              placeholder="Pergunte sobre geometrias, restrições, simulações físicas ou requisitos do regulamento... (Ctrl+Enter para enviar)"
+              required
+            ></textarea>
+            <div class="composer-bar">
+              <div class="composer-controls">
+                <label class="inline-field" for="chat-provider">
+                  <span>Roteador</span>
+                  <select id="chat-provider">
+                    <option value="agy">agy (Gemini CLI)</option>
+                    <option value="codex">codex (ChatGPT CLI)</option>
+                  </select>
+                </label>
+                <label class="checkbox-field" for="chat-hitl">
+                  <input type="checkbox" id="chat-hitl" checked />
+                  <span>Aprovação humana para lote</span>
+                </label>
+              </div>
+              <div class="composer-actions">
+                <button type="button" class="btn-ghost btn-sm" id="chat-clear">Limpar conversa</button>
+                <button type="submit" class="btn-primary" id="chat-submit">Enviar</button>
+              </div>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 2: SIMULADOR & SURROGATE -->
+      <section class="tab-panel" id="panel-simulator" role="tabpanel" aria-labelledby="tab-simulator" hidden>
+        <div class="sim-layout">
+          <form class="panel-card sim-form-card" id="sim-form">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Parâmetros Geométricos</h2>
+                <p class="card-subtitle">Entradas físicas conforme Tabela 4.5 (<code>AircraftInput</code>)</p>
+              </div>
+              <button type="button" class="btn-ghost btn-sm" id="sim-reset">Restaurar padrão</button>
+            </div>
+
+            <fieldset class="field-group">
+              <legend>Configuração &amp; CG</legend>
+              <div class="field-grid">
+                <label class="field">
+                  <span>Arquitetura</span>
+                  <select name="architecture" id="inp-architecture">
+                    <option value="monoplane">Monoplano (N=1)</option>
+                    <option value="biplane">Biplano (N=2)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Posição CG (<code>x_cg</code>)</span>
+                  <input type="number" name="x_cg" step="0.01" min="0.05" max="1.0" value="0.35" required />
+                </label>
+                <label class="field">
+                  <span>Grupo Motopropulsor (<code>gmp</code>)</span>
+                  <input type="number" name="gmp" step="1" min="1" max="3" value="1" required />
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="field-group">
+              <legend>Asa Principal</legend>
+              <div class="field-grid">
+                <label class="field">
+                  <span>Envergadura <code>b_asa</code> [m]</span>
+                  <input type="number" name="b_asa" step="0.01" min="1.2" max="4.2" value="2.35" required />
+                </label>
+                <label class="field">
+                  <span>Corda raiz <code>cr_asa</code> [m]</span>
+                  <input type="number" name="cr_asa" step="0.01" min="0.20" max="0.90" value="0.60" required />
+                </label>
+                <label class="field">
+                  <span>Afilamento <code>afil_asa</code></span>
+                  <input type="number" name="afil_asa" step="0.01" min="0.35" max="1.0" value="0.58" required />
+                </label>
+                <label class="field">
+                  <span>Fração retang. <code>pr_asa</code></span>
+                  <input type="number" name="pr_asa" step="0.01" min="0.0" max="1.0" value="0.50" required />
+                </label>
+                <label class="field">
+                  <span>Incidência <code>inc_asa</code> [°]</span>
+                  <input type="number" name="inc_asa" step="0.1" min="-5.0" max="6.0" value="0.0" required />
+                </label>
+                <label class="field">
+                  <span>Altura asa inf. <code>z_asa</code> [m]</span>
+                  <input type="number" name="z_asa" step="0.01" min="0.05" max="0.60" value="0.20" required />
+                </label>
+                <label class="field" id="field-z-asa2" hidden>
+                  <span>Altura asa sup. <code>z_asa2</code> [m]</span>
+                  <input type="number" name="z_asa2" id="inp-z-asa2" step="0.01" min="0.15" max="0.85" value="0.50" disabled />
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="field-group">
+              <legend>Empenagem Horizontal</legend>
+              <div class="field-grid">
+                <label class="field">
+                  <span>Envergadura <code>b_sh</code> [m]</span>
+                  <input type="number" name="b_sh" step="0.01" min="0.40" max="2.20" value="1.10" required />
+                </label>
+                <label class="field">
+                  <span>Corda raiz <code>cr_sh</code> [m]</span>
+                  <input type="number" name="cr_sh" step="0.01" min="0.10" max="0.55" value="0.24" required />
+                </label>
+                <label class="field">
+                  <span>Afilamento <code>afil_sh</code></span>
+                  <input type="number" name="afil_sh" step="0.01" min="0.35" max="1.0" value="0.65" required />
+                </label>
+                <label class="field">
+                  <span>Fração retang. <code>pr_sh</code></span>
+                  <input type="number" name="pr_sh" step="0.01" min="0.0" max="1.0" value="0.50" required />
+                </label>
+                <label class="field">
+                  <span>Incidência <code>inc_sh</code> [°]</span>
+                  <input type="number" name="inc_sh" step="0.1" min="-6.0" max="4.0" value="-1.0" required />
+                </label>
+                <label class="field">
+                  <span>Distância BA <code>x_sh_ba</code> [m]</span>
+                  <input type="number" name="x_sh_ba" step="0.01" min="0.80" max="2.40" value="1.55" required />
+                </label>
+                <label class="field">
+                  <span>Altura EH <code>z_sh</code> [m]</span>
+                  <input type="number" name="z_sh" step="0.01" min="0.10" max="0.85" value="0.38" required />
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="sim-actions">
+              <button type="submit" class="btn-primary" id="btn-run-physics">Simular Física (LLT)</button>
+              <button type="button" class="btn-secondary" id="btn-run-surrogate">Estimar Surrogate</button>
+            </div>
+            <p class="hint-text" id="surrogate-hint" hidden>
+              Surrogate indisponível: execute <code>scripts/build_all.py</code> para treinar o bundle XGBoost.
+            </p>
+          </form>
+
+          <div class="panel-card sim-results-card" id="sim-results">
+            <div class="empty-state compact">
+              <div class="empty-heading">Nenhum resultado calculado</div>
+              <p class="empty-copy">
+                Ajuste a geometria ao lado e execute a simulação física LLT ou a predição pelo surrogate XGBoost.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: DOCUMENTAÇÃO (RAG) -->
+      <section class="tab-panel" id="panel-rag" role="tabpanel" aria-labelledby="tab-rag" hidden>
+        <div class="panel-card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Busca na Documentação Técnica</h2>
+              <p class="card-subtitle">Recuperação híbrida (TF-IDF palavras + caracteres) sobre o Relatório 2026 com citações rastreáveis</p>
+            </div>
+          </div>
+
+          <form class="rag-search-bar" id="rag-form">
+            <label for="rag-query" class="sr-only">Consulta técnica</label>
+            <input
+              type="text"
+              id="rag-query"
+              placeholder="Ex: Quais são os requisitos de estabilidade longitudinal e margem estática?"
+              required
+            />
+            <label class="inline-field" for="rag-topk">
+              <span>Trechos</span>
+              <select id="rag-topk">
+                <option value="3">3</option>
+                <option value="5" selected>5</option>
+                <option value="8">8</option>
+              </select>
+            </label>
+            <button type="submit" class="btn-primary" id="rag-submit">Buscar</button>
+          </form>
+
+          <div class="prompt-chips rag-chips">
+            <button type="button" class="chip" data-rag-query="Quais os requisitos de envergadura máxima e comprimento de pista?">
+              Requisitos de envergadura e pista
+            </button>
+            <button type="button" class="chip" data-rag-query="Como funciona o modelo aerodinâmico surrogate e quais variáveis são usadas?">
+              Modelo aerodinâmico surrogate
+            </button>
+            <button type="button" class="chip" data-rag-query="Qual a fórmula da pontuação de voo PVOO e eficiência estrutural?">
+              Fórmula do PVOO e EE
+            </button>
+          </div>
+
+          <div id="rag-output" class="rag-output">
+            <div class="empty-state compact">
+              <div class="empty-heading">Pesquise requisitos, equações ou seções do relatório</div>
+              <p class="empty-copy">
+                Respostas fora do corpus acionam abstenção explícita quando a confiança fica abaixo do limiar de evidência.
+              </p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

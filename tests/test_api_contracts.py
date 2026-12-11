@@ -27,7 +27,12 @@ def isolated_client(tmp_path, monkeypatch):
 
 def test_api_without_external_artifacts(isolated_client):
     client, _ = isolated_client
-    assert client.get("/").status_code == 200
+    index_res = client.get("/")
+    assert index_res.status_code == 200
+    assert "/static/styles.css" in index_res.text
+    assert "/static/app.js" in index_res.text
+    assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
     health = client.get("/health")
     assert health.status_code == 200
     assert health.json() == {
