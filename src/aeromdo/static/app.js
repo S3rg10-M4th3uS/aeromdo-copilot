@@ -322,6 +322,7 @@
       if (data.intent === "batch_optimization" && sd.multifidelity_surrogate_pso) {
         const mf = sd.multifidelity_surrogate_pso;
         return renderKpiGrid([
+          { label: "Iterações", value: String(sd.n_iterations ?? "—") },
           { label: "Melhor PVOO", value: fmt(mf.best_p_voo, 2) },
           { label: "MTOW", value: fmt(mf.best_mtow, 2), unit: "kg" },
           { label: "Envergadura", value: fmt(mf.best_b_asa, 2), unit: "m" },
@@ -334,6 +335,15 @@
     }
 
     function buildHitlCard(ticket) {
+      const bd = ticket.evaluation_breakdown || {};
+      const evalBadges =
+        typeof bd.multifidelity_surrogate_pso === "number"
+          ? `
+          <span class="badge mono">multifidelidade: ${escapeHtml(bd.multifidelity_surrogate_pso)}</span>
+          <span class="badge mono">comparações: ${escapeHtml(bd.comparison_strategies_total ?? 0)}</span>
+          <span class="badge mono">total: ${escapeHtml(ticket.estimated_evaluations)} avaliações físicas</span>`
+          : `<span class="badge mono">~${escapeHtml(ticket.estimated_evaluations)} avaliações físicas</span>`;
+
       const card = document.createElement("div");
       card.className = "hitl-card";
       card.innerHTML = `
@@ -344,7 +354,7 @@
         <div style="font-size:0.84rem;">${escapeHtml(ticket.reason)}</div>
         <div class="msg-meta">
           <span class="badge mono">${escapeHtml(ticket.tool_name)}</span>
-          <span class="badge mono">~${escapeHtml(ticket.estimated_evaluations)} avaliações físicas</span>
+          ${evalBadges}
           <span class="badge mono">${escapeHtml(JSON.stringify(ticket.proposed_arguments))}</span>
         </div>
         <div class="hitl-actions">
@@ -370,6 +380,7 @@
           if (mf) {
             resultContainer.innerHTML =
               renderKpiGrid([
+                { label: "Iterações", value: String(res.result.n_iterations ?? ticket.proposed_arguments.n_iterations ?? "—") },
                 { label: "Melhor PVOO", value: fmt(mf.best_p_voo, 2) },
                 { label: "MTOW", value: fmt(mf.best_mtow, 2), unit: "kg" },
                 { label: "PV", value: fmt(mf.best_pv, 2), unit: "kg" },

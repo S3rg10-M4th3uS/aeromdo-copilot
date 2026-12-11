@@ -8,6 +8,7 @@ Supports exclusively local subscription CLI routers:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -32,9 +33,16 @@ from aeromdo.schemas import (
 )
 from aeromdo.surrogate import DEFAULT_MODEL_DIR, MDOSurrogateSuite, run_multifidelity_pso_benchmark
 
+logger = logging.getLogger(__name__)
+
 
 class AeroMDOCopilotAgent:
     """AI Engineer Copilot orchestrating MDO database queries, surrogate ML, physics simulation, and RAG."""
+
+    DEFAULT_PSO_N_PARTICLES = 20
+    DEFAULT_PSO_N_ITERATIONS = 10
+    DEFAULT_PSO_TOP_K_HIGH_FIDELITY = 4
+    DEFAULT_PSO_SEEDS = (42,)
 
     def __init__(
         self,
@@ -177,6 +185,104 @@ class AeroMDOCopilotAgent:
 
         return params
 
+    @staticmethod
+    def _extract_n_iterations_from_text(text: str) -> int | float | None:
+        """Extract an explicit iteration count (including invalid negative/decimal values) from text."""
+        lower = text.lower()
+        patterns = (
+            r"\bn_iterations\s*(?:=|:)\s*([+-]?\d+(?:[.,]\d+)?)",
+            r"(?<![\w.])([+-]?\d+(?:[.,]\d+)?)\s*(?:itera[cç][oõ]es|itera[cç][aã]o|iterations?|iters?)\b",
+            r"\b(?:itera[cç][oõ]es|iterations?|iters?)\s*(?:de|=|:)\s*([+-]?\d+(?:[.,]\d+)?)",
+        )
+        for pat in patterns:
+            m = re.search(pat, lower)
+            if m:
+                raw = m.group(1)
+                if "." in raw or "," in raw:
+                    return float(raw.replace(",", "."))
+                return int(raw)
+        return None
+
+    @classmethod
+    def _resolve_and_validate_n_iterations(
+        cls,
+        message: str,
+        llm_route: dict[str, Any] | None,
+    ) -> int:
+        """Resolve n_iterations from LLM router or text, defaulting to DEFAULT_PSO_N_ITERATIONS and validating >= 1."""
+        raw: Any = None
+        if llm_route and llm_route.get("n_iterations") is not None:
+            raw = llm_route["n_iterations"]
+        else:
+            raw = cls._extract_n_iterations_from_text(message)
+
+        if raw is None:
+            return cls.DEFAULT_PSO_N_ITERATIONS
+
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            raise ValueError(
+                f"n_iterations deve ser um inteiro positivo (>= 1); valor recebido: {raw!r}."
+            )
+        return raw
+
+    def _build_pso_arguments(
+        self,
+        message: str,
+        llm_route: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Build canonical PSO execution arguments shared between HITL ticket and direct execution."""
+        params = self.extract_aircraft_params_from_text(message)
+        if llm_route and llm_route.get("architecture") in ("monoplane", "biplane"):
+            params["architecture"] = llm_route["architecture"]
+        arch = params.get("architecture", "monoplane")
+        n_iterations = self._resolve_and_validate_n_iterations(message, llm_route)
+        return {
+            "architecture": arch,
+            "n_particles": self.DEFAULT_PSO_N_PARTICLES,
+            "n_iterations": n_iterations,
+            "top_k_high_fidelity": self.DEFAULT_PSO_TOP_K_HIGH_FIDELITY,
+            "seeds": list(self.DEFAULT_PSO_SEEDS),
+        }
+
+    @staticmethod
+    def _estimate_pso_evaluations(pso_args: dict[str, Any]) -> dict[str, int]:
+        """Estimate physics evaluations for multifidelity PSO and comparison strategies."""
+        n_particles = int(pso_args["n_particles"])
+        n_iterations = int(pso_args["n_iterations"])
+        top_k = int(pso_args["top_k_high_fidelity"])
+        n_seeds = len(pso_args["seeds"])
+
+        mf_per_seed = top_k * n_iterations
+        std_per_seed = n_particles * n_iterations
+        eq_iters = max(n_iterations // 2, 2)
+        eq_particles = max(mf_per_seed // eq_iters, 2)
+        eq_per_seed = eq_particles * eq_iters
+
+        mf_total = mf_per_seed * n_seeds
+        std_total = std_per_seed * n_seeds
+        eq_total = eq_per_seed * n_seeds
+        comparison_total = std_total + eq_total
+
+        return {
+            "n_seeds": n_seeds,
+            "multifidelity_surrogate_pso": mf_total,
+            "standard_pso_comparison": std_total,
+            "equal_budget_pso_comparison": eq_total,
+            "comparison_strategies_total": comparison_total,
+            "total_physics_evaluations": mf_total + comparison_total,
+        }
+
+    def _execute_pso(self, pso_args: dict[str, Any]) -> dict[str, Any]:
+        """Execute PSO benchmark with exact canonical parameters."""
+        return run_multifidelity_pso_benchmark(
+            self.surrogate,
+            n_particles=int(pso_args["n_particles"]),
+            n_iterations=int(pso_args["n_iterations"]),
+            top_k_high_fidelity=int(pso_args["top_k_high_fidelity"]),
+            architecture=str(pso_args["architecture"]),
+            seeds=[int(s) for s in pso_args["seeds"]],
+        )
+
     ROUTER_SYSTEM_INSTRUCTION = (
         "Você é o roteador de ferramentas (Tool Router) do AeroMDO Copilot, um sistema de engenharia aeronáutica "
         "para a competição SAE BRASIL AeroDesign 2026.\n"
@@ -195,7 +301,8 @@ class AeroMDOCopilotAgent:
         "do Relatório de Projeto 2026 ou do regulamento SAE AeroDesign.\n"
         "6. intent='out_of_scope', tool_name='none': quando a pergunta não tiver relação com engenharia aeronáutica, "
         "MDO, física de voo ou SAE AeroDesign (ex: culinária, futebol, investimentos financeiros, cinema, etc.).\n"
-        "Extraia também parâmetros numéricos se mencionados (b_asa em metros, cr_asa em metros, afil_asa, b_sh, cr_sh, x_sh_ba, x_cg; "
+        "Extraia também parâmetros numéricos se mencionados (b_asa em metros, cr_asa em metros, afil_asa, b_sh, cr_sh, x_sh_ba, x_cg, "
+        "e n_iterations como inteiro positivo quando o usuário informar a quantidade de iterações de PSO/otimização, ex: '100 iterações'; "
         "use null quando um campo numérico não for informado)."
     )
 
@@ -236,6 +343,7 @@ class AeroMDOCopilotAgent:
             "x_sh_ba": {"type": ["number", "null"]},
             "x_cg": {"type": ["number", "null"]},
             "max_b_asa": {"type": ["number", "null"]},
+            "n_iterations": {"type": ["integer", "null"]},
             "order_by": {"type": "string", "enum": ["p_voo", "mtow"]},
         },
         "required": [
@@ -252,6 +360,7 @@ class AeroMDOCopilotAgent:
             "x_sh_ba",
             "x_cg",
             "max_b_asa",
+            "n_iterations",
             "order_by",
         ],
     }
@@ -261,6 +370,7 @@ class AeroMDOCopilotAgent:
         """Route intent & extract parameters via installed `agy` CLI (Gemini Pro subscription, no API key)."""
         agy_bin = shutil.which("agy")
         if not agy_bin:
+            logger.warning("`agy` CLI binary not found in PATH.")
             return None
         prompt = (
             f"{cls.ROUTER_SYSTEM_INSTRUCTION}\n\n"
@@ -277,8 +387,6 @@ class AeroMDOCopilotAgent:
                     "json",
                     "--json-schema",
                     json.dumps(cls.STANDARD_ROUTER_SCHEMA, ensure_ascii=False),
-                    "--effort",
-                    "low",
                     "--disable-slash-commands",
                 ],
                 capture_output=True,
@@ -287,13 +395,20 @@ class AeroMDOCopilotAgent:
                 check=False,
             )
             if proc.returncode != 0 or not proc.stdout.strip():
+                detail = proc.stderr.strip() or proc.stdout.strip()
+                logger.warning(
+                    "`agy` router failed (returncode=%s): %s",
+                    proc.returncode,
+                    detail,
+                )
                 return None
             payload = json.loads(proc.stdout.strip())
             if isinstance(payload.get("structured_output"), dict):
                 return payload["structured_output"]
             if isinstance(payload.get("response"), str):
                 return json.loads(payload["response"].strip())
-        except Exception:
+        except Exception as exc:
+            logger.warning("`agy` router raised an exception: %s", exc)
             return None
         return None
 
@@ -392,27 +507,33 @@ class AeroMDOCopilotAgent:
             )
 
         if intent == "batch_optimization":
-            params = self.extract_aircraft_params_from_text(req.message)
-            if llm_route and llm_route.get("architecture") in ("monoplane", "biplane"):
-                params["architecture"] = llm_route["architecture"]
-            arch = params.get("architecture", "monoplane")
-            proposed_args = {
-                "architecture": arch,
-                "n_particles": 20,
-                "n_iterations": 10,
-                "top_k_high_fidelity": 4,
-            }
+            proposed_args = self._build_pso_arguments(req.message, llm_route)
+            eval_breakdown = self._estimate_pso_evaluations(proposed_args)
+            arch = str(proposed_args["architecture"])
+            n_particles = int(proposed_args["n_particles"])
+            n_iterations = int(proposed_args["n_iterations"])
+            top_k = int(proposed_args["top_k_high_fidelity"])
+            seeds = proposed_args["seeds"]
+            mf_evals = eval_breakdown["multifidelity_surrogate_pso"]
+            std_evals = eval_breakdown["standard_pso_comparison"]
+            eq_evals = eval_breakdown["equal_budget_pso_comparison"]
+            comp_evals = eval_breakdown["comparison_strategies_total"]
+            total_evals = eval_breakdown["total_physics_evaluations"]
+
             if req.require_human_approval_for_batch:
                 ticket_id = f"hitl-{uuid.uuid4().hex[:8]}"
                 approval_ticket = HumanApprovalTicket(
                     ticket_id=ticket_id,
                     tool_name="run_multifidelity_pso",
                     reason=(
-                        "Otimização PSO executa múltiplas simulações físicas acopladas. "
-                        "Requer aprovação humana antes de iniciar o job em lote."
+                        f"Otimização PSO executa múltiplas simulações físicas acopladas "
+                        f"({mf_evals} avaliações na estratégia multifidelidade + {comp_evals} nas estratégias "
+                        f"de comparação: PSO padrão={std_evals} e PSO orçamento equivalente={eq_evals}; "
+                        f"total={total_evals}). Requer aprovação humana antes de iniciar o job em lote."
                     ),
                     proposed_arguments=proposed_args,
-                    estimated_evaluations=10 * 4,
+                    estimated_evaluations=total_evals,
+                    evaluation_breakdown=eval_breakdown,
                     status="pending",
                 )
                 self.pending_tickets[ticket_id] = approval_ticket
@@ -422,7 +543,11 @@ class AeroMDOCopilotAgent:
                         arguments=proposed_args,
                         status="pending_human_approval",
                         latency_ms=0.5,
-                        output_summary={"ticket_id": ticket_id, "status": "pending_human_approval"},
+                        output_summary={
+                            "ticket_id": ticket_id,
+                            "status": "pending_human_approval",
+                            "evaluation_breakdown": eval_breakdown,
+                        },
                     )
                 )
                 elapsed = (time.perf_counter() - t0) * 1000.0
@@ -430,8 +555,11 @@ class AeroMDOCopilotAgent:
                     intent="batch_optimization",
                     answer=(
                         f"Ação pausada para aprovação humana (Human-in-the-Loop): O job `run_multifidelity_pso` "
-                        f"para arquitetura `{arch}` (20 partículas, 10 iterações, top-4 alta fidelidade = 40 chamadas "
-                        f"ao simulador físico) aguarda confirmação no ticket `{ticket_id}`."
+                        f"para arquitetura `{arch}` ({n_particles} partículas, {n_iterations} iterações, "
+                        f"top-{top_k} alta fidelidade, seeds={seeds}) executará {mf_evals} avaliações físicas na "
+                        f"estratégia multifidelidade e {comp_evals} nas estratégias de comparação "
+                        f"(PSO padrão: {std_evals}, orçamento equivalente: {eq_evals}), totalizando {total_evals} "
+                        f"avaliações físicas. Aguarda confirmação no ticket `{ticket_id}`."
                     ),
                     abstained=False,
                     tool_calls=tool_calls,
@@ -442,13 +570,7 @@ class AeroMDOCopilotAgent:
                 )
 
             t_tool = time.perf_counter()
-            pso_res = run_multifidelity_pso_benchmark(
-                self.surrogate,
-                n_particles=16,
-                n_iterations=8,
-                top_k_high_fidelity=4,
-                architecture=arch,
-            )
+            pso_res = self._execute_pso(proposed_args)
             t_lat = (time.perf_counter() - t_tool) * 1000.0
             tool_calls.append(
                 ToolCallRecord(
@@ -459,16 +581,21 @@ class AeroMDOCopilotAgent:
                     output_summary={
                         "best_p_voo": pso_res["multifidelity_surrogate_pso"]["best_p_voo"],
                         "physics_calls_reduction_pct": pso_res["physics_calls_reduction_pct"],
+                        "n_iterations": n_iterations,
+                        "evaluation_breakdown": eval_breakdown,
                     },
                 )
             )
             structured_data = pso_res
             mf = pso_res["multifidelity_surrogate_pso"]
             answer = (
-                f"Otimização PSO Multifidelidade concluída: Melhor PVOO = {mf['best_p_voo']:.2f} "
-                f"(MTOW = {mf['best_mtow']:.2f} kg, PV = {mf['best_pv']:.2f} kg, Bw = {mf['best_b_asa']:.2f} m), "
-                f"reduzindo em {pso_res['physics_calls_reduction_pct']:.1f}% as chamadas ao simulador físico "
-                f"(speedup de {pso_res['wall_clock_speedup_x']:.2f}x)."
+                f"Otimização PSO Multifidelidade concluída ({n_particles} partículas, {n_iterations} iterações, "
+                f"top-{top_k} alta fidelidade, arquitetura `{arch}`): "
+                f"Melhor PVOO = {mf['best_p_voo']:.2f} "
+                f"(MTOW = {mf['best_mtow']:.2f} kg, PV = {mf['best_pv']:.2f} kg, Bw = {mf['best_b_asa']:.2f} m). "
+                f"Custo físico: {mf_evals} avaliações multifidelidade + {comp_evals} nas estratégias de comparação "
+                f"(total {total_evals}), reduzindo em {pso_res['physics_calls_reduction_pct']:.1f}% as chamadas ao "
+                f"simulador físico (speedup de {pso_res['wall_clock_speedup_x']:.2f}x)."
             )
 
         elif intent == "single_simulation":
@@ -654,13 +781,5 @@ class AeroMDOCopilotAgent:
             raise KeyError(f"Ticket {ticket_id} not found.")
         ticket = self.pending_tickets[ticket_id]
         ticket.status = "approved"
-        args = ticket.proposed_arguments
-        res = run_multifidelity_pso_benchmark(
-            self.surrogate,
-            n_particles=min(int(args.get("n_particles", 12)), 12),
-            n_iterations=min(int(args.get("n_iterations", 5)), 5),
-            top_k_high_fidelity=min(int(args.get("top_k_high_fidelity", 3)), 3),
-            architecture=str(args.get("architecture", "monoplane")),
-            seeds=[42],
-        )
+        res = self._execute_pso(ticket.proposed_arguments)
         return {"ticket": ticket.model_dump(), "result": res}

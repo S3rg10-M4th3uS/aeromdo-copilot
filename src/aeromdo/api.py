@@ -80,7 +80,10 @@ def rag_search_endpoint(q: str, top_k: int = 5) -> RAGResponse:
 def agent_chat_endpoint(req: AgentChatRequest) -> AgentChatResponse:
     """Main conversational agent endpoint with tool calling, citations, and Human-in-the-Loop."""
     agent = get_agent()
-    return agent.chat(req)
+    try:
+        return agent.chat(req)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @app.post("/agent/approve/{ticket_id}")

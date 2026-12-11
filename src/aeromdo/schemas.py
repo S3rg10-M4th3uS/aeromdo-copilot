@@ -225,6 +225,10 @@ class HumanApprovalTicket(BaseModel):
     reason: str
     proposed_arguments: dict[str, Any]
     estimated_evaluations: int
+    evaluation_breakdown: dict[str, int] = Field(
+        default_factory=dict,
+        description="Breakdown of estimated physics evaluations across multifidelity and comparison strategies.",
+    )
     status: Literal["pending", "approved", "rejected"] = "pending"
 
 
