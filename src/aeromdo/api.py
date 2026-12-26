@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
@@ -63,10 +63,13 @@ def simulate_endpoint(inp: AircraftInput) -> SimulationResult:
 
 
 @app.post("/surrogate/predict", response_model=SurrogatePrediction)
-def surrogate_predict_endpoint(inp: AircraftInput) -> SurrogatePrediction:
+def surrogate_predict_endpoint(
+    inp: AircraftInput,
+    solver_target: Literal["LLT", "AVL"] = "LLT",
+) -> SurrogatePrediction:
     """Run millisecond XGBoost surrogate inference with constraint feasibility probability."""
     agent = get_agent()
-    return agent.surrogate.predict(inp)
+    return agent.surrogate.predict(inp, solver_target=solver_target)
 
 
 @app.get("/rag/search", response_model=RAGResponse)

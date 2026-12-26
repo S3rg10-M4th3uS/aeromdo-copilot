@@ -61,7 +61,7 @@ def test_batch_waits_for_explicit_approval(isolated_client, monkeypatch, provide
         "architecture": "monoplane",
     })
     benchmark = Mock(return_value={"physics_calls_reduction_pct": 80.0})
-    monkeypatch.setattr(agent_module, "run_multifidelity_pso_benchmark", benchmark)
+    monkeypatch.setattr(agent_module, "optimize_aircraft_pso", benchmark)
     response = client.post("/agent/chat", json={
         "message": "Rodar PSO para monoplano", "provider": provider
     })
@@ -129,14 +129,16 @@ def test_route_with_agy_omits_effort_and_parses_structured_output(monkeypatch):
 
 def _fake_pso_result(n_iterations: int) -> dict:
     return {
+        "mode": "multifidelity_pso",
         "n_iterations": n_iterations,
+        "full_physics_equivalent_calls": 20 * n_iterations,
         "physics_calls_reduction_pct": 80.0,
-        "wall_clock_speedup_x": 4.2,
         "multifidelity_surrogate_pso": {
             "best_p_voo": 92.5,
             "best_mtow": 14.2,
             "best_pv": 3.4,
             "best_b_asa": 2.45,
+            "wall_time_ms": 1250.0,
         },
     }
 
@@ -163,7 +165,7 @@ def test_pso_100_iterations_hitl_ticket_and_approval(isolated_client, monkeypatc
         },
     )
     benchmark = Mock(return_value=_fake_pso_result(100))
-    monkeypatch.setattr(agent_module, "run_multifidelity_pso_benchmark", benchmark)
+    monkeypatch.setattr(agent_module, "optimize_aircraft_pso", benchmark)
 
     response = client.post(
         "/agent/chat",
@@ -188,15 +190,13 @@ def test_pso_100_iterations_hitl_ticket_and_approval(isolated_client, monkeypatc
     assert ticket.evaluation_breakdown == {
         "n_seeds": 1,
         "multifidelity_surrogate_pso": 400,
-        "standard_pso_comparison": 2000,
-        "equal_budget_pso_comparison": 400,
-        "comparison_strategies_total": 2400,
-        "total_physics_evaluations": 2800,
+        "full_physics_equivalent_calls": 2000,
+        "total_physics_evaluations": 400,
     }
-    assert ticket.estimated_evaluations == 2800
+    assert ticket.estimated_evaluations == 400
     assert "100 iterações" in chat.answer
     assert "400" in chat.answer
-    assert "2400" in chat.answer
+    assert "2000" in chat.answer
     benchmark.assert_not_called()
 
     approved = client.post(f"/agent/approve/{ticket.ticket_id}")
@@ -226,7 +226,7 @@ def test_pso_100_iterations_direct_mode_matches_ticket(isolated_client, monkeypa
         },
     )
     benchmark = Mock(return_value=_fake_pso_result(100))
-    monkeypatch.setattr(agent_module, "run_multifidelity_pso_benchmark", benchmark)
+    monkeypatch.setattr(agent_module, "optimize_aircraft_pso", benchmark)
 
     response = client.post(
         "/agent/chat",
@@ -261,7 +261,7 @@ def test_pso_100_iterations_direct_mode_matches_ticket(isolated_client, monkeypa
 def test_pso_default_iterations_and_validation(isolated_client, monkeypatch):
     client, agent = isolated_client
     benchmark = Mock(return_value=_fake_pso_result(10))
-    monkeypatch.setattr(agent_module, "run_multifidelity_pso_benchmark", benchmark)
+    monkeypatch.setattr(agent_module, "optimize_aircraft_pso", benchmark)
 
     monkeypatch.setattr(
         agent,
@@ -283,7 +283,8 @@ def test_pso_default_iterations_and_validation(isolated_client, monkeypatch):
     assert ticket is not None
     assert ticket.proposed_arguments["n_iterations"] == 10
     assert ticket.evaluation_breakdown["multifidelity_surrogate_pso"] == 40
-    assert ticket.estimated_evaluations == 280
+    assert ticket.evaluation_breakdown["full_physics_equivalent_calls"] == 200
+    assert ticket.estimated_evaluations == 40
     benchmark.assert_not_called()
 
     direct_res = client.post(
@@ -301,7 +302,7 @@ def test_pso_default_iterations_and_validation(isolated_client, monkeypatch):
     )
     benchmark.reset_mock()
 
-    for bad_val in (0, -5, 1.5, True):
+    for bad_val in (0, -5, 1.5, True, 201):
         monkeypatch.setattr(
             agent,
             "_route_with_agy",

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import shutil
 import sqlite3
@@ -31,7 +30,7 @@ from aeromdo.schemas import (
     HumanApprovalTicket,
     ToolCallRecord,
 )
-from aeromdo.surrogate import DEFAULT_MODEL_DIR, MDOSurrogateSuite, run_multifidelity_pso_benchmark
+from aeromdo.surrogate import DEFAULT_MODEL_DIR, MDOSurrogateSuite, optimize_aircraft_pso
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +40,7 @@ class AeroMDOCopilotAgent:
 
     DEFAULT_PSO_N_PARTICLES = 20
     DEFAULT_PSO_N_ITERATIONS = 10
+    MAX_PSO_N_ITERATIONS = 200
     DEFAULT_PSO_TOP_K_HIGH_FIDELITY = 4
     DEFAULT_PSO_SEEDS = (42,)
 
@@ -219,9 +219,9 @@ class AeroMDOCopilotAgent:
         if raw is None:
             return cls.DEFAULT_PSO_N_ITERATIONS
 
-        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1 or raw > cls.MAX_PSO_N_ITERATIONS:
             raise ValueError(
-                f"n_iterations deve ser um inteiro positivo (>= 1); valor recebido: {raw!r}."
+                f"n_iterations deve ser um inteiro entre 1 e {cls.MAX_PSO_N_ITERATIONS}; valor recebido: {raw!r}."
             )
         return raw
 
@@ -246,35 +246,25 @@ class AeroMDOCopilotAgent:
 
     @staticmethod
     def _estimate_pso_evaluations(pso_args: dict[str, Any]) -> dict[str, int]:
-        """Estimate physics evaluations for multifidelity PSO and comparison strategies."""
+        """Estimate physics evaluations for the production multifidelity PSO run."""
         n_particles = int(pso_args["n_particles"])
         n_iterations = int(pso_args["n_iterations"])
         top_k = int(pso_args["top_k_high_fidelity"])
         n_seeds = len(pso_args["seeds"])
 
-        mf_per_seed = top_k * n_iterations
-        std_per_seed = n_particles * n_iterations
-        eq_iters = max(n_iterations // 2, 2)
-        eq_particles = max(mf_per_seed // eq_iters, 2)
-        eq_per_seed = eq_particles * eq_iters
-
-        mf_total = mf_per_seed * n_seeds
-        std_total = std_per_seed * n_seeds
-        eq_total = eq_per_seed * n_seeds
-        comparison_total = std_total + eq_total
+        mf_total = top_k * n_iterations * n_seeds
+        full_eq_total = n_particles * n_iterations * n_seeds
 
         return {
             "n_seeds": n_seeds,
             "multifidelity_surrogate_pso": mf_total,
-            "standard_pso_comparison": std_total,
-            "equal_budget_pso_comparison": eq_total,
-            "comparison_strategies_total": comparison_total,
-            "total_physics_evaluations": mf_total + comparison_total,
+            "full_physics_equivalent_calls": full_eq_total,
+            "total_physics_evaluations": mf_total,
         }
 
     def _execute_pso(self, pso_args: dict[str, Any]) -> dict[str, Any]:
-        """Execute PSO benchmark with exact canonical parameters."""
-        return run_multifidelity_pso_benchmark(
+        """Execute production multifidelity PSO with exact canonical parameters."""
+        return optimize_aircraft_pso(
             self.surrogate,
             n_particles=int(pso_args["n_particles"]),
             n_iterations=int(pso_args["n_iterations"]),
@@ -515,9 +505,7 @@ class AeroMDOCopilotAgent:
             top_k = int(proposed_args["top_k_high_fidelity"])
             seeds = proposed_args["seeds"]
             mf_evals = eval_breakdown["multifidelity_surrogate_pso"]
-            std_evals = eval_breakdown["standard_pso_comparison"]
-            eq_evals = eval_breakdown["equal_budget_pso_comparison"]
-            comp_evals = eval_breakdown["comparison_strategies_total"]
+            full_eq_evals = eval_breakdown["full_physics_equivalent_calls"]
             total_evals = eval_breakdown["total_physics_evaluations"]
 
             if req.require_human_approval_for_batch:
@@ -526,10 +514,9 @@ class AeroMDOCopilotAgent:
                     ticket_id=ticket_id,
                     tool_name="run_multifidelity_pso",
                     reason=(
-                        f"Otimização PSO executa múltiplas simulações físicas acopladas "
-                        f"({mf_evals} avaliações na estratégia multifidelidade + {comp_evals} nas estratégias "
-                        f"de comparação: PSO padrão={std_evals} e PSO orçamento equivalente={eq_evals}; "
-                        f"total={total_evals}). Requer aprovação humana antes de iniciar o job em lote."
+                        f"Otimização PSO multifidelidade executará {mf_evals} simulações físicas acopladas "
+                        f"(vs. {full_eq_evals} no PSO totalmente físico equivalente). "
+                        f"Requer aprovação humana antes de iniciar o job em lote."
                     ),
                     proposed_arguments=proposed_args,
                     estimated_evaluations=total_evals,
@@ -556,10 +543,8 @@ class AeroMDOCopilotAgent:
                     answer=(
                         f"Ação pausada para aprovação humana (Human-in-the-Loop): O job `run_multifidelity_pso` "
                         f"para arquitetura `{arch}` ({n_particles} partículas, {n_iterations} iterações, "
-                        f"top-{top_k} alta fidelidade, seeds={seeds}) executará {mf_evals} avaliações físicas na "
-                        f"estratégia multifidelidade e {comp_evals} nas estratégias de comparação "
-                        f"(PSO padrão: {std_evals}, orçamento equivalente: {eq_evals}), totalizando {total_evals} "
-                        f"avaliações físicas. Aguarda confirmação no ticket `{ticket_id}`."
+                        f"top-{top_k} alta fidelidade, seeds={seeds}) executará {mf_evals} avaliações físicas "
+                        f"(equivalente físico completo: {full_eq_evals}). Aguarda confirmação no ticket `{ticket_id}`."
                     ),
                     abstained=False,
                     tool_calls=tool_calls,
@@ -588,14 +573,14 @@ class AeroMDOCopilotAgent:
             )
             structured_data = pso_res
             mf = pso_res["multifidelity_surrogate_pso"]
+            wall_s = float(mf.get("wall_time_ms", 0.0)) / 1000.0
             answer = (
                 f"Otimização PSO Multifidelidade concluída ({n_particles} partículas, {n_iterations} iterações, "
                 f"top-{top_k} alta fidelidade, arquitetura `{arch}`): "
                 f"Melhor PVOO = {mf['best_p_voo']:.2f} "
                 f"(MTOW = {mf['best_mtow']:.2f} kg, PV = {mf['best_pv']:.2f} kg, Bw = {mf['best_b_asa']:.2f} m). "
-                f"Custo físico: {mf_evals} avaliações multifidelidade + {comp_evals} nas estratégias de comparação "
-                f"(total {total_evals}), reduzindo em {pso_res['physics_calls_reduction_pct']:.1f}% as chamadas ao "
-                f"simulador físico (speedup de {pso_res['wall_clock_speedup_x']:.2f}x)."
+                f"Custo físico: {mf_evals} avaliações (vs. {full_eq_evals} no PSO totalmente físico, "
+                f"redução de {pso_res['physics_calls_reduction_pct']:.1f}%) em {wall_s:.2f} s."
             )
 
         elif intent == "single_simulation":

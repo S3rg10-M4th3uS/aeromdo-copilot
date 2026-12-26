@@ -11,6 +11,8 @@ build/
 .env
 data/*.db
 artifacts/models/*.pkl
+artifacts/models/*.ubj
+artifacts/models/manifest.json
 
 # External team source data (not distributed with the repository)
 data/raw/

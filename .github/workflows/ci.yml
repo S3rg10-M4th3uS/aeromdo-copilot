@@ -19,4 +19,4 @@ jobs:
       - name: Install Python package
         run: pip install -e ".[dev]"
       - name: Run physics, API contracts and agent approval tests
-        run: pytest tests/test_physics.py tests/test_api_contracts.py
+        run: pytest tests/test_physics.py tests/test_api_contracts.py tests/test_phase1_consistency.py

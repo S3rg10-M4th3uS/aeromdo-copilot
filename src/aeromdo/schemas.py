@@ -163,7 +163,7 @@ class SurrogatePrediction(BaseModel):
     """Fast ML surrogate prediction with uncertainty and constraint feasibility."""
 
     architecture: Literal["monoplane", "biplane"]
-    solver_target: Literal["AVL", "LLT"] = "AVL"
+    solver_target: Literal["AVL", "LLT"] = "LLT"
     predicted_mtow: float = Field(..., description="Predicted MTOW [kg].")
     predicted_pv: float = Field(..., description="Predicted Empty Weight PV [kg].")
     predicted_p_voo: float = Field(..., description="Predicted Flight Score PVOO.")

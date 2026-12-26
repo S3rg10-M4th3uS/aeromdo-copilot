@@ -15,12 +15,12 @@ Reproduces and audits:
 from __future__ import annotations
 
 import json
+import logging
 import math
-import pickle
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -40,6 +40,13 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 from xgboost import XGBClassifier, XGBRegressor
 
+from aeromdo.constraints import (
+    MIN_AR_ASA,
+    MIN_AR_SH,
+    MIN_ME,
+    compute_h_total,
+    evaluate_constraints,
+)
 from aeromdo.data_pipeline import DEFAULT_DB_PATH
 from aeromdo.physics import (
     LiftingSurface,
@@ -51,12 +58,15 @@ from aeromdo.physics import (
 )
 from aeromdo.schemas import AircraftInput, SurrogatePrediction
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_DIR = Path(__file__).resolve().parents[2] / "artifacts" / "models"
+MANIFEST_FORMAT_VERSION = 2
 
-# Strictly raw design variables (zero derived constraint variables to prevent leakage)
+# Strictly raw design variables + solver fidelity flag (zero derived constraint variables to prevent leakage)
 FEATURE_COLS: list[str] = [
     "is_biplane",
+    "is_avl",
     "x_cg",
     "b_asa",
     "z_asa",
@@ -88,9 +98,14 @@ REGRESSION_TARGETS: list[str] = [
 
 
 def _prepare_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Extract strictly raw geometric input parameters (no derived constraint features)."""
+    """Extract strictly raw geometric input parameters + solver flag (no derived constraint features)."""
     out = pd.DataFrame(index=df.index)
     out["is_biplane"] = (df["architecture"] == "biplane").astype(float)
+    out["is_avl"] = (
+        (df["solver"].astype(str).str.upper() == "AVL").astype(float)
+        if "solver" in df.columns
+        else 0.0
+    )
     out["x_cg"] = df["x_cg"].astype(float)
     out["b_asa"] = df["b_asa"].astype(float)
     out["z_asa"] = df["z_asa"].astype(float)
@@ -145,6 +160,13 @@ def evaluate_real_avl_subset(df: pd.DataFrame, seed: int = 42) -> dict[str, Any]
     for col in ["b_asa", "cr_asa", "afil_asa", "b_sh", "cr_sh", "x_sh_ba"]:
         rounded[col] = rounded[col].round(4)
     avl_dedup = avl_df.loc[~rounded.duplicated()].reset_index(drop=True)
+    if len(avl_dedup) < 10:
+        return {
+            "total_avl_rows": int(len(avl_df)),
+            "unique_avl_rows": int(len(avl_dedup)),
+            "test_rows": 0,
+            "metrics_by_target": {},
+        }
 
     X_avl = _prepare_features(avl_dedup)
     idx_tr, idx_te = train_test_split(
@@ -271,6 +293,7 @@ class MDOSurrogateSuite:
         self,
         db_path: Path = DEFAULT_DB_PATH,
         seed: int = 42,
+        run_polar_validation: bool = True,
     ) -> dict[str, Any]:
         """Train surrogate models on historical AVL + LLT evaluations with both Random and GroupKFold splits."""
         self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -299,69 +322,84 @@ class MDOSurrogateSuite:
         X = _prepare_features(valid_df)
         y_feas = valid_df["is_feasible"].to_numpy(dtype=int)
         groups = valid_df["source_file"].to_numpy()
+        n_campaigns = int(valid_df["source_file"].nunique())
 
         # ------------------------------------------------------------------
-        # Protocol A: 5-Fold GroupKFold by `source_file` (zero campaign leakage)
+        # Protocol A: GroupKFold by `source_file` (zero campaign leakage)
         # ------------------------------------------------------------------
-        gkf = GroupKFold(n_splits=5)
-        oof_prob_feas = np.zeros(len(valid_df), dtype=float)
-        oof_preds_reg: dict[str, np.ndarray] = {
-            t: np.zeros(len(valid_df), dtype=float) for t in ("cl_max_voo", "mtow", "p_voo", "x_dec", "cm_0", "cm_a", "me")
-        }
+        n_splits = min(5, n_campaigns)
+        if n_splits >= 2:
+            gkf = GroupKFold(n_splits=n_splits)
+            oof_prob_feas = np.zeros(len(valid_df), dtype=float)
+            oof_preds_reg: dict[str, np.ndarray] = {
+                t: np.zeros(len(valid_df), dtype=float) for t in ("cl_max_voo", "mtow", "p_voo", "x_dec", "cm_0", "cm_a", "me")
+            }
 
-        for tr_idx, te_idx in gkf.split(X, y_feas, groups=groups):
-            clf_fold = XGBClassifier(
-                n_estimators=180,
-                max_depth=5,
-                learning_rate=0.07,
-                subsample=0.85,
-                colsample_bytree=0.9,
-                random_state=seed,
-                n_jobs=4,
-                eval_metric="logloss",
-            )
-            clf_fold.fit(X.iloc[tr_idx], y_feas[tr_idx])
-            oof_prob_feas[te_idx] = clf_fold.predict_proba(X.iloc[te_idx])[:, 1]
-
-            for t in oof_preds_reg:
-                y_target = valid_df[t].to_numpy(dtype=float)
-                reg_fold = XGBRegressor(
+            for tr_idx, te_idx in gkf.split(X, y_feas, groups=groups):
+                clf_fold = XGBClassifier(
                     n_estimators=180,
                     max_depth=5,
-                    learning_rate=0.06,
+                    learning_rate=0.07,
                     subsample=0.85,
                     colsample_bytree=0.9,
                     random_state=seed,
                     n_jobs=4,
+                    eval_metric="logloss",
                 )
-                reg_fold.fit(X.iloc[tr_idx], y_target[tr_idx])
-                oof_preds_reg[t][te_idx] = reg_fold.predict(X.iloc[te_idx])
+                clf_fold.fit(X.iloc[tr_idx], y_feas[tr_idx])
+                oof_prob_feas[te_idx] = clf_fold.predict_proba(X.iloc[te_idx])[:, 1]
 
-        oof_pred_feas = (oof_prob_feas >= 0.5).astype(int)
-        grouped_cv_feas_metrics = {
-            "roc_auc": round(float(roc_auc_score(y_feas, oof_prob_feas)), 4),
-            "f1": round(float(f1_score(y_feas, oof_pred_feas)), 4),
-            "precision": round(float(precision_score(y_feas, oof_pred_feas)), 4),
-            "recall": round(float(recall_score(y_feas, oof_pred_feas)), 4),
-            "n_campaigns": int(valid_df["source_file"].nunique()),
-        }
-        grouped_cv_reg_metrics = {
-            t: compute_regression_metrics(valid_df[t].to_numpy(dtype=float), pred_arr)
-            for t, pred_arr in oof_preds_reg.items()
-        }
+                for t in oof_preds_reg:
+                    y_target = valid_df[t].to_numpy(dtype=float)
+                    reg_fold = XGBRegressor(
+                        n_estimators=180,
+                        max_depth=5,
+                        learning_rate=0.06,
+                        subsample=0.85,
+                        colsample_bytree=0.9,
+                        random_state=seed,
+                        n_jobs=4,
+                    )
+                    reg_fold.fit(X.iloc[tr_idx], y_target[tr_idx])
+                    oof_preds_reg[t][te_idx] = reg_fold.predict(X.iloc[te_idx])
+
+            oof_pred_feas = (oof_prob_feas >= 0.5).astype(int)
+            has_both_classes = len(np.unique(y_feas)) == 2
+            grouped_cv_feas_metrics = {
+                "roc_auc": round(float(roc_auc_score(y_feas, oof_prob_feas)), 4) if has_both_classes else 0.0,
+                "f1": round(float(f1_score(y_feas, oof_pred_feas, zero_division=0)), 4),
+                "precision": round(float(precision_score(y_feas, oof_pred_feas, zero_division=0)), 4),
+                "recall": round(float(recall_score(y_feas, oof_pred_feas, zero_division=0)), 4),
+                "n_campaigns": n_campaigns,
+            }
+            grouped_cv_reg_metrics = {
+                t: compute_regression_metrics(valid_df[t].to_numpy(dtype=float), pred_arr)
+                for t, pred_arr in oof_preds_reg.items()
+            }
+        else:
+            grouped_cv_feas_metrics = {
+                "roc_auc": 0.0,
+                "f1": 0.0,
+                "precision": 0.0,
+                "recall": 0.0,
+                "n_campaigns": n_campaigns,
+            }
+            grouped_cv_reg_metrics = {}
 
         # ------------------------------------------------------------------
         # Protocol B: Deduplicated 80/20 Stratified Split (within-domain interpolation)
         # ------------------------------------------------------------------
+        class_counts = np.bincount(y_feas, minlength=2)
+        stratify_arg = y_feas if (class_counts[0] >= 2 and class_counts[1] >= 2) else None
         idx_tr, idx_te = train_test_split(
             np.arange(len(valid_df)),
             test_size=0.20,
             random_state=seed,
-            stratify=y_feas,
+            stratify=stratify_arg,
         )
         X_tr, X_te = X.iloc[idx_tr], X.iloc[idx_te]
 
-        # 1. Feasibility Classifier (XGBoost on strictly raw features)
+        # 1. Feasibility Classifier (XGBoost on strictly raw features + solver flag)
         clf = XGBClassifier(
             n_estimators=220,
             max_depth=6,
@@ -376,11 +414,12 @@ class MDOSurrogateSuite:
         prob_feas = clf.predict_proba(X_te)[:, 1]
         pred_feas = (prob_feas >= 0.5).astype(int)
 
+        has_both_test_classes = len(np.unique(y_feas[idx_te])) == 2
         feas_metrics = {
-            "roc_auc": round(float(roc_auc_score(y_feas[idx_te], prob_feas)), 4),
-            "f1": round(float(f1_score(y_feas[idx_te], pred_feas)), 4),
-            "precision": round(float(precision_score(y_feas[idx_te], pred_feas)), 4),
-            "recall": round(float(recall_score(y_feas[idx_te], pred_feas)), 4),
+            "roc_auc": round(float(roc_auc_score(y_feas[idx_te], prob_feas)), 4) if has_both_test_classes else 0.0,
+            "f1": round(float(f1_score(y_feas[idx_te], pred_feas, zero_division=0)), 4),
+            "precision": round(float(precision_score(y_feas[idx_te], pred_feas, zero_division=0)), 4),
+            "recall": round(float(recall_score(y_feas[idx_te], pred_feas, zero_division=0)), 4),
             "test_samples": int(len(idx_te)),
             "features_used": FEATURE_COLS,
         }
@@ -433,7 +472,7 @@ class MDOSurrogateSuite:
         avl_validation = evaluate_real_avl_subset(df, seed=seed)
 
         # 4. Polar validation reproducing Table 4.3 of Relatório 2026 (grouped by wing geometry)
-        polar_table_4_3 = evaluate_aerodynamic_polar_surrogate(seed=seed)
+        polar_table_4_3 = evaluate_aerodynamic_polar_surrogate(seed=seed) if run_polar_validation else {}
 
         self.metrics_summary = {
             "dataset_total_rows": int(len(df)),
@@ -456,46 +495,113 @@ class MDOSurrogateSuite:
         return self.metrics_summary
 
     def save(self) -> None:
-        """Persist trained models and metrics to disk."""
+        """Persist trained models in native XGBoost UBJSON format with a versioned manifest (no pickle)."""
         self.model_dir.mkdir(parents=True, exist_ok=True)
-        bundle = {
-            "regressors": self.regressors,
-            "feasibility_clf": self.feasibility_clf,
-            "metrics_summary": self.metrics_summary,
+        regressor_files: dict[str, str] = {}
+        for target, model in self.regressors.items():
+            fname = f"reg_{target}.ubj"
+            # Save the native Booster directly to avoid XGBoost/sklearn `_estimator_type` incompatibility.
+            model.get_booster().save_model(str(self.model_dir / fname))
+            regressor_files[target] = fname
+
+        clf_file: str | None = None
+        if self.feasibility_clf is not None:
+            clf_file = "feasibility_clf.ubj"
+            self.feasibility_clf.get_booster().save_model(str(self.model_dir / clf_file))
+
+        manifest = {
+            "format_version": MANIFEST_FORMAT_VERSION,
+            "feature_cols": FEATURE_COLS,
+            "regression_targets": list(regressor_files.keys()),
+            "regressor_files": regressor_files,
+            "feasibility_clf_file": clf_file,
         }
-        with open(self.model_dir / "surrogate_bundle.pkl", "wb") as f:
-            pickle.dump(bundle, f)
+        with open(self.model_dir / "manifest.json", "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2, ensure_ascii=False)
         with open(self.model_dir / "surrogate_metrics.json", "w", encoding="utf-8") as f:
             json.dump(self.metrics_summary, f, indent=2, ensure_ascii=False)
 
     def load(self) -> bool:
-        """Load trained models from disk if available."""
-        bundle_path = self.model_dir / "surrogate_bundle.pkl"
-        if not bundle_path.exists():
+        """Load trained native XGBoost models verified against `manifest.json`."""
+        manifest_path = self.model_dir / "manifest.json"
+        if not manifest_path.exists():
             return False
-        with open(bundle_path, "rb") as f:
-            bundle = pickle.load(f)
-        self.regressors = bundle["regressors"]
-        self.feasibility_clf = bundle["feasibility_clf"]
-        self.metrics_summary = bundle.get("metrics_summary", {})
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except Exception as exc:
+            logger.warning("Failed to read surrogate manifest at %s: %s", manifest_path, exc)
+            return False
+
+        if manifest.get("format_version") != MANIFEST_FORMAT_VERSION:
+            logger.warning(
+                "Unsupported surrogate manifest version %r (expected %s).",
+                manifest.get("format_version"),
+                MANIFEST_FORMAT_VERSION,
+            )
+            return False
+        if manifest.get("feature_cols") != FEATURE_COLS:
+            logger.warning(
+                "Surrogate manifest feature_cols mismatch; please retrain with scripts/build_all.py."
+            )
+            return False
+
+        regressor_files: dict[str, str] = manifest.get("regressor_files", {})
+        clf_file: str | None = manifest.get("feasibility_clf_file")
+        if not regressor_files or not clf_file:
+            logger.warning("Surrogate manifest is missing model file entries.")
+            return False
+
+        loaded_regs: dict[str, XGBRegressor] = {}
+        for target, fname in regressor_files.items():
+            path = self.model_dir / fname
+            if not path.exists():
+                logger.warning("Missing surrogate regressor artifact: %s", path)
+                return False
+            reg = XGBRegressor()
+            reg.load_model(str(path))
+            loaded_regs[target] = reg
+
+        clf_path = self.model_dir / clf_file
+        if not clf_path.exists():
+            logger.warning("Missing surrogate feasibility classifier artifact: %s", clf_path)
+            return False
+        clf = XGBClassifier()
+        clf.load_model(str(clf_path))
+
+        metrics_path = self.model_dir / "surrogate_metrics.json"
+        metrics_summary: dict[str, Any] = {}
+        if metrics_path.exists():
+            with open(metrics_path, "r", encoding="utf-8") as f:
+                metrics_summary = json.load(f)
+
+        self.regressors = loaded_regs
+        self.feasibility_clf = clf
+        self.metrics_summary = metrics_summary
         return True
 
-    def predict(self, inp: AircraftInput) -> SurrogatePrediction:
-        """Run millisecond surrogate inference for a single AircraftInput."""
+    def predict(
+        self,
+        inp: AircraftInput,
+        solver_target: Literal["LLT", "AVL"] = "LLT",
+    ) -> SurrogatePrediction:
+        """Run millisecond surrogate inference for a single AircraftInput conditioned on `solver_target`."""
         if not self.regressors or self.feasibility_clf is None:
             if not self.load():
                 raise RuntimeError("Surrogate models are not trained yet. Run train_and_evaluate() first.")
 
         t0 = time.perf_counter()
+        is_biplane = inp.architecture == "biplane"
         gap = (
             max((inp.z_asa2 or (inp.z_asa + 0.25)) - inp.z_asa, 0.10)
-            if inp.architecture == "biplane"
+            if is_biplane
             else 0.0
         )
         row_df = pd.DataFrame(
             [
                 {
                     "architecture": inp.architecture,
+                    "solver": solver_target,
                     "x_cg": inp.x_cg,
                     "b_asa": inp.b_asa,
                     "z_asa": inp.z_asa,
@@ -526,21 +632,31 @@ class MDOSurrogateSuite:
         cp_sh = inp.cr_sh * inp.afil_sh
         s_sh = inp.pr_sh * inp.b_sh * inp.cr_sh + (1.0 - inp.pr_sh) * 0.5 * (inp.cr_sh + cp_sh) * inp.b_sh
         ar_sh = (inp.b_sh**2) / max(s_sh, 1e-6)
+        h_total = compute_h_total(
+            z_asa=inp.z_asa,
+            z_sh=inp.z_sh,
+            is_biplane=is_biplane,
+            gap=gap,
+            gmp=inp.gmp,
+        )
 
-        geom_ok = (
-            ar_asa >= 4.1
-            and ar_sh >= 4.1
-            and inp.b_asa <= 4.0
-            and preds["cm_0"] >= 0.0
-            and preds["cm_a"] < 0.0
-            and preds["me"] >= 0.015
-            and preds["x_dec"] <= 55.0
+        _, geom_ok, _ = evaluate_constraints(
+            ar_asa=ar_asa,
+            ar_sh=ar_sh,
+            cm_0=preds["cm_0"],
+            cm_a=preds["cm_a"],
+            me=preds["me"],
+            h_total=h_total,
+            b_asa=inp.b_asa,
+            x_dec=preds["x_dec"],
+            mtow=preds["mtow"],
+            pv=preds["pv"],
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         return SurrogatePrediction(
             architecture=inp.architecture,
-            solver_target="AVL",
+            solver_target=solver_target,
             predicted_mtow=round(preds["mtow"], 4),
             predicted_pv=round(preds["pv"], 4),
             predicted_p_voo=round(preds["p_voo"], 4),
@@ -554,7 +670,11 @@ class MDOSurrogateSuite:
             inference_time_ms=round(elapsed_ms, 3),
         )
 
-    def predict_batch_df(self, candidates: list[AircraftInput]) -> pd.DataFrame:
+    def predict_batch_df(
+        self,
+        candidates: list[AircraftInput],
+        solver_target: Literal["LLT", "AVL"] = "LLT",
+    ) -> pd.DataFrame:
         """Vectorized batch inference across candidate geometries in a single XGBoost call."""
         if not self.regressors or self.feasibility_clf is None:
             if not self.load():
@@ -570,6 +690,7 @@ class MDOSurrogateSuite:
             records.append(
                 {
                     "architecture": inp.architecture,
+                    "solver": solver_target,
                     "x_cg": inp.x_cg,
                     "b_asa": inp.b_asa,
                     "z_asa": inp.z_asa,
@@ -605,6 +726,272 @@ class MDOSurrogateSuite:
         return out
 
 
+_PSO_BOUNDS = np.array(
+    [
+        [0.20, 0.45],  # x_cg
+        [2.00, 3.20],  # b_asa
+        [0.16, 0.28],  # z_asa
+        [0.52, 0.68],  # afil_asa
+        [0.45, 0.68],  # cr_asa
+        [0.35, 0.65],  # pr_asa
+        [-1.0, 2.0],   # inc_asa
+        [0.85, 1.40],  # b_sh
+        [1.35, 1.85],  # x_sh_ba
+        [0.25, 0.50],  # z_sh
+        [0.55, 0.85],  # afil_sh
+        [0.18, 0.30],  # cr_sh
+        [0.40, 0.75],  # pr_sh
+        [-3.0, 0.0],   # inc_sh
+    ]
+)
+
+
+def _vec_to_input(x: np.ndarray, architecture: str) -> AircraftInput:
+    z_asa = float(x[2])
+    return AircraftInput(
+        architecture="biplane" if architecture == "biplane" else "monoplane",
+        x_cg=round(float(x[0]), 4),
+        b_asa=round(float(x[1]), 4),
+        z_asa=round(z_asa, 4),
+        z_asa2=round(z_asa + 0.28, 4) if architecture == "biplane" else None,
+        afil_asa=round(float(x[3]), 4),
+        cr_asa=round(float(x[4]), 4),
+        pr_asa=round(float(x[5]), 4),
+        inc_asa=float(round(x[6])),
+        b_sh=round(float(x[7]), 4),
+        x_sh_ba=round(float(x[8]), 4),
+        z_sh=round(float(x[9]), 4),
+        afil_sh=round(float(x[10]), 4),
+        cr_sh=round(float(x[11]), 4),
+        pr_sh=round(float(x[12]), 4),
+        inc_sh=float(round(x[13])),
+        gmp=1,
+    )
+
+
+def _run_single_pso(
+    surrogate: MDOSurrogateSuite,
+    *,
+    architecture: str,
+    run_seed: int,
+    particles: int,
+    iterations: int,
+    multifidelity: bool,
+    top_k: int,
+) -> dict[str, Any]:
+    """Execute one PSO run (either full-physics or residual-corrected multi-fidelity surrogate)."""
+    bounds = _PSO_BOUNDS
+    dim = len(bounds)
+    rng = np.random.default_rng(run_seed)
+    pos = rng.uniform(bounds[:, 0], bounds[:, 1], size=(particles, dim))
+    vel = np.zeros_like(pos)
+    pbest_pos = pos.copy()
+    pbest_obj = np.full(particles, float("inf"))
+    gbest_pos = pos[0].copy()
+    gbest_obj = float("inf")
+    gbest_result = None
+
+    physics_calls = 0
+    surrogate_calls = 0
+    history_best_pvoo: list[float] = []
+    archive_x: list[np.ndarray] = []
+    archive_pvoo_resid: list[float] = []
+    archive_feas: list[float] = []
+    t_start = time.perf_counter()
+
+    w_inertia = 0.68
+    c1 = 1.45
+    c2 = 1.45
+
+    for _ in range(iterations):
+        candidates = [_vec_to_input(pos[i], architecture) for i in range(particles)]
+
+        if not multifidelity:
+            for i, cand in enumerate(candidates):
+                res = run_simulation(cand)
+                physics_calls += 1
+                obj = res.outputs.objective_f if res.constraints.is_feasible else (res.outputs.objective_f + 1e5)
+                if obj < pbest_obj[i]:
+                    pbest_obj[i] = obj
+                    pbest_pos[i] = pos[i].copy()
+                if obj < gbest_obj:
+                    gbest_obj = obj
+                    gbest_pos = pos[i].copy()
+                    gbest_result = res
+        else:
+            batch_df = surrogate.predict_batch_df(candidates, solver_target="LLT")
+            surrogate_calls += particles
+
+            ar_pen = (
+                np.maximum(0.0, MIN_AR_ASA - batch_df["ar_asa"].to_numpy())
+                + np.maximum(0.0, MIN_AR_SH - batch_df["ar_sh"].to_numpy())
+            )
+            stab_pen = (
+                np.maximum(0.0, -batch_df["pred_cm_0"].to_numpy())
+                + np.maximum(0.0, batch_df["pred_cm_a"].to_numpy())
+                + np.maximum(0.0, MIN_ME - batch_df["pred_me"].to_numpy())
+            )
+            # Physics-informed PVOO using exact analytical Eq. 1.1 with surrogate MTOW & PV
+            b_arr = batch_df["b_asa"].to_numpy()
+            pv_arr = np.maximum(batch_df["pred_pv"].to_numpy(), 1.5)
+            cp_arr = np.maximum(batch_df["pred_mtow"].to_numpy() - pv_arr, 0.0)
+            f_n = 1.0 if architecture == "biplane" else 1.22
+            phys_pvoo = 50.0 * (cp_arr / pv_arr) * f_n * (1.15 ** (-b_arr))
+            surr_feas_prob = batch_df["feasibility_prob"].to_numpy()
+
+            # Online residual-based correction (consistent PVOO & feasibility scales)
+            if len(archive_x) >= 8:
+                X_arch = np.asarray(archive_x)
+                local_rf = RandomForestRegressor(n_estimators=30, max_depth=6, random_state=run_seed)
+                local_rf.fit(X_arch, np.asarray(archive_pvoo_resid))
+                delta_pvoo = np.clip(local_rf.predict(pos), -40.0, 40.0)
+                tree_preds = np.array([est.predict(pos) for est in local_rf.estimators_])
+                ucb_bonus = 0.25 * np.std(tree_preds, axis=0)
+                corrected_pvoo = np.maximum(phys_pvoo + delta_pvoo + ucb_bonus, 0.0)
+
+                if 0.0 in archive_feas and 1.0 in archive_feas:
+                    feas_rf = RandomForestRegressor(n_estimators=20, max_depth=5, random_state=run_seed)
+                    feas_rf.fit(X_arch, np.asarray(archive_feas))
+                    local_feas_prob = np.clip(feas_rf.predict(pos), 0.0, 1.0)
+                    eff_feas_prob = 0.6 * surr_feas_prob + 0.4 * local_feas_prob
+                else:
+                    eff_feas_prob = surr_feas_prob
+            else:
+                corrected_pvoo = phys_pvoo
+                eff_feas_prob = surr_feas_prob
+
+            surr_obj = -corrected_pvoo * eff_feas_prob + 5000.0 * (ar_pen + stab_pen)
+
+            top_indices = np.argsort(surr_obj)[:top_k]
+            top_set = set(int(idx) for idx in top_indices)
+
+            for i in range(particles):
+                if i in top_set:
+                    res = run_simulation(candidates[i])
+                    physics_calls += 1
+                    obj = res.outputs.objective_f if res.constraints.is_feasible else (res.outputs.objective_f + 1e5)
+                    archive_x.append(pos[i].copy())
+                    archive_pvoo_resid.append(float(res.outputs.p_voo - phys_pvoo[i]))
+                    archive_feas.append(1.0 if res.constraints.is_feasible else 0.0)
+                    if obj < pbest_obj[i]:
+                        pbest_obj[i] = obj
+                        pbest_pos[i] = pos[i].copy()
+                    if obj < gbest_obj:
+                        gbest_obj = obj
+                        gbest_pos = pos[i].copy()
+                        gbest_result = res
+                else:
+                    if pbest_obj[i] == float("inf") and ar_pen[i] == 0.0:
+                        pbest_obj[i] = float(surr_obj[i]) + 50.0
+                        pbest_pos[i] = pos[i].copy()
+
+        best_pvoo_now = (
+            float(gbest_result.outputs.p_voo)
+            if (gbest_result is not None and gbest_result.constraints.is_feasible)
+            else 0.0
+        )
+        history_best_pvoo.append(round(best_pvoo_now, 3))
+
+        r1 = rng.random(size=(particles, dim))
+        r2 = rng.random(size=(particles, dim))
+        vel = w_inertia * vel + c1 * r1 * (pbest_pos - pos) + c2 * r2 * (gbest_pos - pos)
+        pos = np.clip(pos + vel, bounds[:, 0], bounds[:, 1])
+
+    elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+    is_feas = bool(gbest_result.constraints.is_feasible) if gbest_result else False
+    return {
+        "seed": run_seed,
+        "best_p_voo": round(float(gbest_result.outputs.p_voo), 4) if (gbest_result and is_feas) else 0.0,
+        "best_mtow": round(float(gbest_result.outputs.mtow), 4) if gbest_result else 0.0,
+        "best_pv": round(float(gbest_result.outputs.pv), 4) if gbest_result else 0.0,
+        "best_b_asa": round(float(gbest_result.inputs.b_asa), 4) if gbest_result else 0.0,
+        "best_me": round(float(gbest_result.constraints.me), 4) if gbest_result else 0.0,
+        "best_design": gbest_result.inputs.model_dump() if gbest_result else None,
+        "is_feasible": is_feas,
+        "physics_solver_calls": int(physics_calls),
+        "surrogate_calls": int(surrogate_calls),
+        "wall_time_ms": round(elapsed_ms, 2),
+        "convergence_history": history_best_pvoo,
+    }
+
+
+def _summarize_pso_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    pvoos = np.array([r["best_p_voo"] for r in runs], dtype=float)
+    times = np.array([r["wall_time_ms"] for r in runs], dtype=float)
+    calls = int(np.mean([r["physics_solver_calls"] for r in runs]))
+    surr = int(np.mean([r["surrogate_calls"] for r in runs]))
+    best_idx = int(np.argmax(pvoos))
+    return {
+        "best_p_voo": round(float(np.mean(pvoos)), 4),
+        "std_p_voo": round(float(np.std(pvoos)), 4),
+        "min_p_voo": round(float(np.min(pvoos)), 4),
+        "max_p_voo": round(float(np.max(pvoos)), 4),
+        "best_mtow": runs[best_idx]["best_mtow"],
+        "best_pv": runs[best_idx]["best_pv"],
+        "best_b_asa": runs[best_idx]["best_b_asa"],
+        "best_me": runs[best_idx]["best_me"],
+        "best_design": runs[best_idx]["best_design"],
+        "is_feasible": bool(all(r["is_feasible"] for r in runs)),
+        "physics_solver_calls": calls,
+        "surrogate_calls": surr,
+        "wall_time_ms": round(float(np.mean(times)), 2),
+        "convergence_history": runs[0]["convergence_history"],
+        "per_seed_p_voo": [r["best_p_voo"] for r in runs],
+    }
+
+
+def optimize_aircraft_pso(
+    surrogate: MDOSurrogateSuite,
+    *,
+    n_particles: int = 20,
+    n_iterations: int = 10,
+    top_k_high_fidelity: int = 4,
+    architecture: str = "monoplane",
+    seed: int = 42,
+    seeds: list[int] | None = None,
+) -> dict[str, Any]:
+    """Run production multi-fidelity surrogate-assisted PSO without extra comparison baselines."""
+    if not (1 <= n_particles <= 100):
+        raise ValueError(f"n_particles must be between 1 and 100; got {n_particles}.")
+    if not (1 <= n_iterations <= 200):
+        raise ValueError(f"n_iterations must be between 1 and 200; got {n_iterations}.")
+    if not (1 <= top_k_high_fidelity <= n_particles):
+        raise ValueError(
+            f"top_k_high_fidelity must be between 1 and n_particles ({n_particles}); got {top_k_high_fidelity}."
+        )
+
+    seed_list = seeds if seeds is not None else [seed]
+    mf_runs = [
+        _run_single_pso(
+            surrogate,
+            architecture=architecture,
+            run_seed=s,
+            particles=n_particles,
+            iterations=n_iterations,
+            multifidelity=True,
+            top_k=top_k_high_fidelity,
+        )
+        for s in seed_list
+    ]
+    mf_summary = _summarize_pso_runs(mf_runs)
+    full_eq_calls = n_particles * n_iterations
+    calls_saved_pct = (
+        100.0 * (full_eq_calls - mf_summary["physics_solver_calls"]) / max(full_eq_calls, 1)
+    )
+    return {
+        "mode": "multifidelity_pso",
+        "architecture": "biplane" if architecture == "biplane" else "monoplane",
+        "n_seeds": len(seed_list),
+        "seeds": seed_list,
+        "n_particles": n_particles,
+        "n_iterations": n_iterations,
+        "top_k_high_fidelity": top_k_high_fidelity,
+        "multifidelity_surrogate_pso": mf_summary,
+        "full_physics_equivalent_calls": full_eq_calls,
+        "physics_calls_reduction_pct": round(calls_saved_pct, 2),
+    }
+
+
 def run_multifidelity_pso_benchmark(
     surrogate: MDOSurrogateSuite,
     n_particles: int = 20,
@@ -624,200 +1011,50 @@ def run_multifidelity_pso_benchmark(
     """
     seed_list = seeds if seeds is not None else [seed, 101, 202, 303, 404]
 
-    bounds = np.array(
-        [
-            [0.20, 0.45],  # x_cg
-            [2.00, 3.20],  # b_asa
-            [0.16, 0.28],  # z_asa
-            [0.52, 0.68],  # afil_asa
-            [0.45, 0.68],  # cr_asa
-            [0.35, 0.65],  # pr_asa
-            [-1.0, 2.0],   # inc_asa
-            [0.85, 1.40],  # b_sh
-            [1.35, 1.85],  # x_sh_ba
-            [0.25, 0.50],  # z_sh
-            [0.55, 0.85],  # afil_sh
-            [0.18, 0.30],  # cr_sh
-            [0.40, 0.75],  # pr_sh
-            [-3.0, 0.0],   # inc_sh
-        ]
-    )
-    dim = len(bounds)
-
-    def vec_to_input(x: np.ndarray) -> AircraftInput:
-        z_asa = float(x[2])
-        return AircraftInput(
-            architecture="biplane" if architecture == "biplane" else "monoplane",
-            x_cg=round(float(x[0]), 4),
-            b_asa=round(float(x[1]), 4),
-            z_asa=round(z_asa, 4),
-            z_asa2=round(z_asa + 0.28, 4) if architecture == "biplane" else None,
-            afil_asa=round(float(x[3]), 4),
-            cr_asa=round(float(x[4]), 4),
-            pr_asa=round(float(x[5]), 4),
-            inc_asa=float(round(x[6])),
-            b_sh=round(float(x[7]), 4),
-            x_sh_ba=round(float(x[8]), 4),
-            z_sh=round(float(x[9]), 4),
-            afil_sh=round(float(x[10]), 4),
-            cr_sh=round(float(x[11]), 4),
-            pr_sh=round(float(x[12]), 4),
-            inc_sh=float(round(x[13])),
-            gmp=1,
-        )
-
-    def run_single_pso(
-        run_seed: int,
-        particles: int,
-        iterations: int,
-        multifidelity: bool,
-        top_k: int,
-    ) -> dict[str, Any]:
-        rng = np.random.default_rng(run_seed)
-        pos = rng.uniform(bounds[:, 0], bounds[:, 1], size=(particles, dim))
-        vel = np.zeros_like(pos)
-        pbest_pos = pos.copy()
-        pbest_obj = np.full(particles, float("inf"))
-        gbest_pos = pos[0].copy()
-        gbest_obj = float("inf")
-        gbest_result = None
-
-        physics_calls = 0
-        surrogate_calls = 0
-        history_best_pvoo: list[float] = []
-        archive_x: list[np.ndarray] = []
-        archive_obj: list[float] = []
-        t_start = time.perf_counter()
-
-        w_inertia = 0.68
-        c1 = 1.45
-        c2 = 1.45
-
-        for _ in range(iterations):
-            candidates = [vec_to_input(pos[i]) for i in range(particles)]
-
-            if not multifidelity:
-                for i, cand in enumerate(candidates):
-                    res = run_simulation(cand)
-                    physics_calls += 1
-                    obj = res.outputs.objective_f if res.constraints.is_feasible else (res.outputs.objective_f + 1e5)
-                    if obj < pbest_obj[i]:
-                        pbest_obj[i] = obj
-                        pbest_pos[i] = pos[i].copy()
-                    if obj < gbest_obj:
-                        gbest_obj = obj
-                        gbest_pos = pos[i].copy()
-                        gbest_result = res
-            else:
-                batch_df = surrogate.predict_batch_df(candidates)
-                surrogate_calls += particles
-
-                ar_pen = np.maximum(0.0, 4.1 - batch_df["ar_asa"].to_numpy()) + np.maximum(0.0, 4.1 - batch_df["ar_sh"].to_numpy())
-                stab_pen = (
-                    np.maximum(0.0, -batch_df["pred_cm_0"].to_numpy())
-                    + np.maximum(0.0, batch_df["pred_cm_a"].to_numpy())
-                    + np.maximum(0.0, 0.02 - batch_df["pred_me"].to_numpy())
-                )
-                # Physics-informed PVOO using exact analytical Eq. 1.1 with surrogate MTOW & PV
-                b_arr = batch_df["b_asa"].to_numpy()
-                pv_arr = np.maximum(batch_df["pred_pv"].to_numpy(), 1.5)
-                cp_arr = np.maximum(batch_df["pred_mtow"].to_numpy() - pv_arr, 0.0)
-                f_n = 1.0 if architecture == "biplane" else 1.22
-                phys_pvoo = 50.0 * (cp_arr / pv_arr) * f_n * (1.15 ** (-b_arr))
-
-                surr_obj = (
-                    -phys_pvoo * batch_df["feasibility_prob"].to_numpy()
-                    + 5000.0 * (ar_pen + stab_pen)
-                )
-
-                # Online active-learning correction from high-fidelity archive collected during this PSO run
-                if len(archive_x) >= 8:
-                    local_rf = RandomForestRegressor(n_estimators=30, max_depth=6, random_state=run_seed)
-                    local_rf.fit(np.asarray(archive_x), np.asarray(archive_obj))
-                    local_pred = local_rf.predict(pos)
-                    surr_obj = 0.5 * surr_obj + 0.5 * local_pred
-
-                top_indices = np.argsort(surr_obj)[:top_k]
-                top_set = set(int(idx) for idx in top_indices)
-
-                for i in range(particles):
-                    if i in top_set:
-                        res = run_simulation(candidates[i])
-                        physics_calls += 1
-                        obj = res.outputs.objective_f if res.constraints.is_feasible else (res.outputs.objective_f + 1e5)
-                        archive_x.append(pos[i].copy())
-                        archive_obj.append(float(res.outputs.objective_f if res.constraints.is_feasible else 0.0))
-                        if obj < pbest_obj[i]:
-                            pbest_obj[i] = obj
-                            pbest_pos[i] = pos[i].copy()
-                        if obj < gbest_obj:
-                            gbest_obj = obj
-                            gbest_pos = pos[i].copy()
-                            gbest_result = res
-                    else:
-                        if pbest_obj[i] == float("inf") and ar_pen[i] == 0.0:
-                            pbest_obj[i] = float(surr_obj[i]) + 50.0
-                            pbest_pos[i] = pos[i].copy()
-
-            best_pvoo_now = float(gbest_result.outputs.p_voo) if (gbest_result is not None and gbest_result.constraints.is_feasible) else 0.0
-            history_best_pvoo.append(round(best_pvoo_now, 3))
-
-            r1 = rng.random(size=(particles, dim))
-            r2 = rng.random(size=(particles, dim))
-            vel = w_inertia * vel + c1 * r1 * (pbest_pos - pos) + c2 * r2 * (gbest_pos - pos)
-            pos = np.clip(pos + vel, bounds[:, 0], bounds[:, 1])
-
-        elapsed_ms = (time.perf_counter() - t_start) * 1000.0
-        is_feas = bool(gbest_result.constraints.is_feasible) if gbest_result else False
-        return {
-            "seed": run_seed,
-            "best_p_voo": round(float(gbest_result.outputs.p_voo), 4) if (gbest_result and is_feas) else 0.0,
-            "best_mtow": round(float(gbest_result.outputs.mtow), 4) if gbest_result else 0.0,
-            "best_pv": round(float(gbest_result.outputs.pv), 4) if gbest_result else 0.0,
-            "best_b_asa": round(float(gbest_result.inputs.b_asa), 4) if gbest_result else 0.0,
-            "best_me": round(float(gbest_result.constraints.me), 4) if gbest_result else 0.0,
-            "is_feasible": is_feas,
-            "physics_solver_calls": int(physics_calls),
-            "surrogate_calls": int(surrogate_calls),
-            "wall_time_ms": round(elapsed_ms, 2),
-            "convergence_history": history_best_pvoo,
-        }
-
-    # Equal-budget parameters (same total physics calls = top_k_high_fidelity * n_iterations)
     total_mf_calls = top_k_high_fidelity * n_iterations
     eq_iters = max(n_iterations // 2, 2)
     eq_particles = max(total_mf_calls // eq_iters, 2)
 
-    std_runs = [run_single_pso(s, n_particles, n_iterations, False, n_particles) for s in seed_list]
-    mf_runs = [run_single_pso(s, n_particles, n_iterations, True, top_k_high_fidelity) for s in seed_list]
-    eq_runs = [run_single_pso(s, eq_particles, eq_iters, False, eq_particles) for s in seed_list]
+    std_runs = [
+        _run_single_pso(
+            surrogate,
+            architecture=architecture,
+            run_seed=s,
+            particles=n_particles,
+            iterations=n_iterations,
+            multifidelity=False,
+            top_k=n_particles,
+        )
+        for s in seed_list
+    ]
+    mf_runs = [
+        _run_single_pso(
+            surrogate,
+            architecture=architecture,
+            run_seed=s,
+            particles=n_particles,
+            iterations=n_iterations,
+            multifidelity=True,
+            top_k=top_k_high_fidelity,
+        )
+        for s in seed_list
+    ]
+    eq_runs = [
+        _run_single_pso(
+            surrogate,
+            architecture=architecture,
+            run_seed=s,
+            particles=eq_particles,
+            iterations=eq_iters,
+            multifidelity=False,
+            top_k=eq_particles,
+        )
+        for s in seed_list
+    ]
 
-    def summarize_runs(runs: list[dict[str, Any]]) -> dict[str, Any]:
-        pvoos = np.array([r["best_p_voo"] for r in runs], dtype=float)
-        times = np.array([r["wall_time_ms"] for r in runs], dtype=float)
-        calls = int(np.mean([r["physics_solver_calls"] for r in runs]))
-        surr = int(np.mean([r["surrogate_calls"] for r in runs]))
-        best_idx = int(np.argmax(pvoos))
-        return {
-            "best_p_voo": round(float(np.mean(pvoos)), 4),
-            "std_p_voo": round(float(np.std(pvoos)), 4),
-            "min_p_voo": round(float(np.min(pvoos)), 4),
-            "max_p_voo": round(float(np.max(pvoos)), 4),
-            "best_mtow": runs[best_idx]["best_mtow"],
-            "best_pv": runs[best_idx]["best_pv"],
-            "best_b_asa": runs[best_idx]["best_b_asa"],
-            "best_me": runs[best_idx]["best_me"],
-            "is_feasible": bool(all(r["is_feasible"] for r in runs)),
-            "physics_solver_calls": calls,
-            "surrogate_calls": surr,
-            "wall_time_ms": round(float(np.mean(times)), 2),
-            "convergence_history": runs[0]["convergence_history"],
-            "per_seed_p_voo": [r["best_p_voo"] for r in runs],
-        }
-
-    std_summary = summarize_runs(std_runs)
-    mf_summary = summarize_runs(mf_runs)
-    eq_summary = summarize_runs(eq_runs)
+    std_summary = _summarize_pso_runs(std_runs)
+    mf_summary = _summarize_pso_runs(mf_runs)
+    eq_summary = _summarize_pso_runs(eq_runs)
 
     calls_saved_pct = (
         100.0

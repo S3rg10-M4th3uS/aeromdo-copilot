@@ -27,16 +27,16 @@ from aeromdo.schemas import Citation, RAGResponse
 STOPWORDS_PT = {
     "a", "ao", "aos", "aquela", "aquelas", "aquele", "aqueles", "aquilo", "as", "até",
     "com", "como", "da", "das", "de", "dela", "delas", "dele", "deles", "depois",
-    "do", "dos", "e", "ela", "elas", "ele", "eles", "em", "entre", "era", "eram",
-    "essa", "essas", "esse", "esses", "esta", "estas", "este", "estes", "eu", "foi",
-    "for", "foram", "há", "isso", "isto", "já", "lhe", "lhes", "mais", "mas", "me",
-    "mesmo", "meu", "meus", "minha", "minhas", "muito", "na", "nas", "nem", "no",
-    "nos", "nós", "nossa", "nossas", "nosso", "nossos", "num", "numa", "não", "o",
-    "os", "ou", "para", "pela", "pelas", "pelo", "pelos", "por", "qual", "ais",
-    "quais", "quando", "que", "quem", "se", "sem", "seu", "seus", "só", "sua",
-    "suas", "são", "também", "te", "tem", "tendo", "tenho", "ter", "teu", "teus",
-    "tive", "todos", "tu", "tua", "tuas", "tudo", "um", "uma", "umas", "uns", "você",
-    "vocês", "vos", "à", "às", "é", "qual", "quais", "sobre", "relatório", "equipe",
+    "do", "dos", "e", "ela", "elas", "ele", "eles", "em", "entre", "equipe", "era",
+    "eram", "essa", "essas", "esse", "esses", "esta", "estas", "este", "estes", "eu",
+    "foi", "for", "foram", "há", "isso", "isto", "já", "lhe", "lhes", "mais", "mas",
+    "me", "mesmo", "meu", "meus", "minha", "minhas", "muito", "na", "nas", "nem",
+    "no", "nos", "nossa", "nossas", "nosso", "nossos", "num", "numa", "não", "nós",
+    "o", "os", "ou", "para", "pela", "pelas", "pelo", "pelos", "por", "quais",
+    "qual", "quando", "que", "quem", "relatório", "se", "sem", "seu", "seus", "sobre",
+    "sua", "suas", "são", "só", "também", "te", "tem", "tendo", "tenho", "ter", "teu",
+    "teus", "tive", "todos", "tu", "tua", "tuas", "tudo", "um", "uma", "umas", "uns",
+    "você", "vocês", "vos", "à", "às", "é",
 }
 
 

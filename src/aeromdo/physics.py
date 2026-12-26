@@ -17,14 +17,40 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 import numpy as np
 from scipy.stats import qmc
 
+from aeromdo.constraints import compute_h_total, evaluate_constraints
 from aeromdo.schemas import (
     AircraftInput,
     SimulationConstraints,
     SimulationOutputs,
     SimulationResult,
+)
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+# Precomputed polynomial fits for empty weight (PV) buildup tables (exact same inputs as original MATLAB scripts).
+_DENS_ESPUMA = 45.0 / 1e9  # kg/mm^3
+_COEFS_FUS = np.polyfit([0.0, 1160.0, 1240.0, 1600.0], [0.0, 265.0, 305.0, 350.0], 2)
+_COEFS_LONG_ASA = np.polyfit([0.0, 2.1, 2.5], [0.0, 75.0, 145.0], 1)
+_COEFS_LONG_SH = np.polyfit([0.0, 1.4, 2.1], [0.0, 33.0, 81.0], 1)
+_COEFS_PROF = np.polyfit([0.0, 0.35, 0.63], [0.0, 29.0, 43.0], 2)
+_COEFS_AIL = np.polyfit([0.0, 1.09, 1.449], [0.0, 26.0, 41.60], 1)
+_COEFS_NERV_ASA = np.polyfit(
+    np.array([0.0, 20.0, 40.0, 60.0, 80.0, 100.0]),
+    np.array([0.0, 10402.53, 41610.13, 93622.8, 166440.54, 260063.34]) * _DENS_ESPUMA * 1000.0,
+    2,
+)
+_COEFS_NERV_SH = np.polyfit(
+    np.array([0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]),
+    np.array([0.0, 822.26, 3289.02, 7400.3, 13156.1, 20556.4, 29601.21, 40290.54, 52624.38, 66602.73, 82225.59])
+    * _DENS_ESPUMA
+    * 1000.0,
+    2,
 )
 
 
@@ -365,23 +391,16 @@ def _pv_nervuras_surface(
     """Compute foam ribs mass [g] for wing or tail (PV_NERVURAS.m)."""
     if b_m <= 0.0 or cr_m <= 0.0:
         return 0.0
-    dens_espuma = 45.0 / (1e9)  # kg/mm^3
     envergadura = b_m * 100.0
     corda_raiz = cr_m * 100.0
     corda_ponta = cp_m * 100.0
 
-    x_asa = np.array([0.0, 20.0, 40.0, 60.0, 80.0, 100.0])
-    vol_asa = np.array([0.0, 10402.53, 41610.13, 93622.8, 166440.54, 260063.34])
-    coefs_asa = np.polyfit(x_asa, vol_asa * dens_espuma * 1000.0, 2)
-
     if is_wing:
-        coefs = coefs_asa
+        coefs = _COEFS_NERV_ASA
         nerv_fix = corda_raiz * (85.0 / 68.0)
         min_afil_parcela = 10.0
     else:
-        x_pts = np.array([0.0, 5.0, 10.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0])
-        vol_pts = np.array([0.0, 822.26, 3289.02, 7400.3, 13156.1, 20556.4, 29601.21, 40290.54, 52624.38, 66602.73, 82225.59])
-        coefs = np.polyfit(x_pts, vol_pts * dens_espuma * 1000.0, 2)
+        coefs = _COEFS_NERV_SH
         nerv_fix = corda_raiz * (34.0 / 25.0)
         min_afil_parcela = 12.5
 
@@ -420,60 +439,67 @@ def _pv_nervuras_surface(
         massa_total_reta = 0.0
     else:
         # Matches PV_NERVURAS.m line 159 which uses coefs_nerv_asa for the straight section
-        massa_total_reta = float(2.0 * melhor_n * np.polyval(coefs_asa, corda_raiz))
+        massa_total_reta = float(2.0 * melhor_n * np.polyval(_COEFS_NERV_ASA, corda_raiz))
 
     return float(nerv_fix + massa_total_reta + massa_total_afil)
 
 
-def compute_empty_weight_pv(
-    asa: LiftingSurface, sh: LiftingSurface, x_sh_ba: float, conf: int = 1, gmp: int = 1
+def compute_empty_weight_pv_from_scalars(
+    b_asa: float,
+    cr_asa: float,
+    cp_asa: float,
+    pr_asa: float,
+    s_asa: float,
+    b_sh: float,
+    cr_sh: float,
+    cp_sh: float,
+    pr_sh: float,
+    s_sh: float,
+    x_sh_ba: float,
+    conf: int = 1,
+    gmp: int = 1,
 ) -> float:
-    """Component buildup Empty Weight model in kg (PV_AVIAO.m)."""
+    """Component buildup Empty Weight model in kg from scalar geometric inputs (PV_AVIAO.m)."""
     # Fuselage (PV_FUSELAGEM.m)
-    coefs_fus = np.polyfit([0.0, 1160.0, 1240.0, 1600.0], [0.0, 265.0, 305.0, 350.0], 2)
-    massa_fuselagem = float(np.polyval(coefs_fus, x_sh_ba * 1000.0) + 153.0 + 72.0)
+    massa_fuselagem = float(np.polyval(_COEFS_FUS, x_sh_ba * 1000.0) + 153.0 + 72.0)
 
     # Spar (cascao_1_long.m / cascao_1_long_biplano.m)
-    coefs_long_asa = np.polyfit([0.0, 2.1, 2.5], [0.0, 75.0, 145.0], 1)
-    coefs_long_sh = np.polyfit([0.0, 1.4, 2.1], [0.0, 33.0, 81.0], 1)
-    massa_long_sh = float(np.polyval(coefs_long_sh, sh.b))
+    massa_long_sh = float(np.polyval(_COEFS_LONG_SH, b_sh))
 
     # Torsion box (cascao_5_longe_de_casa_ct.m)
-    massa_ct_asa = (185.0 / 1.449) * asa.s
-    massa_ct_sh = (57.0 / 0.35) * sh.s
+    massa_ct_asa = (185.0 / 1.449) * s_asa
+    massa_ct_sh = (57.0 / 0.35) * s_sh
 
     # Ribs (PV_NERVURAS.m)
-    massa_nerv_asa = _pv_nervuras_surface(asa.b, asa.cr, asa.cp, asa.pr, is_wing=True)
-    massa_nerv_sh = _pv_nervuras_surface(sh.b, sh.cr, sh.cp, sh.pr, is_wing=False)
+    massa_nerv_asa = _pv_nervuras_surface(b_asa, cr_asa, cp_asa, pr_asa, is_wing=True)
+    massa_nerv_sh = _pv_nervuras_surface(b_sh, cr_sh, cp_sh, pr_sh, is_wing=False)
 
     # Covering (cascao_4_o_retorno_entelas.m)
-    massa_entel_asa = 2.0 * asa.s * 40.0
-    massa_entel_sh = 2.0 * sh.s * 40.0
+    massa_entel_asa = 2.0 * s_asa * 40.0
+    massa_entel_sh = 2.0 * s_sh * 40.0
 
     # Trailing edge & dowels (PV_BF_NEW.m, PV_TAR_NEW.m)
     dens_balsa = 130.0
     esp_balsa = 1.5 / 1000.0
-    massa_bf_asa = 0.1 * esp_balsa * asa.b * dens_balsa * 1000.0
-    massa_bf_sh = 0.021 * esp_balsa * sh.b * dens_balsa * 1000.0
-    massa_tar_asa = ((6.0 / 1000.0) ** 2) * asa.b * dens_balsa * 1000.0 * 2.0
-    massa_tar_sh = ((4.0 / 1000.0) ** 2) * sh.b * dens_balsa * 1000.0
+    massa_bf_asa = 0.1 * esp_balsa * b_asa * dens_balsa * 1000.0
+    massa_bf_sh = 0.021 * esp_balsa * b_sh * dens_balsa * 1000.0
+    massa_tar_asa = ((6.0 / 1000.0) ** 2) * b_asa * dens_balsa * 1000.0 * 2.0
+    massa_tar_sh = ((4.0 / 1000.0) ** 2) * b_sh * dens_balsa * 1000.0
 
     # Control surfaces (cascao_2_profundas.m, cascao_3_aileras.m)
-    coefs_prof = np.polyfit([0.0, 0.35, 0.63], [0.0, 29.0, 43.0], 2)
-    massa_profundas = float(np.polyval(coefs_prof, sh.s))
-    coefs_ail = np.polyfit([0.0, 1.09, 1.449], [0.0, 26.0, 41.60], 1)
+    massa_profundas = float(np.polyval(_COEFS_PROF, s_sh))
 
     if conf == 1:
-        massa_long_asa = float(np.polyval(coefs_long_asa, asa.b))
+        massa_long_asa = float(np.polyval(_COEFS_LONG_ASA, b_asa))
         massa_asa = (
             massa_long_asa + massa_ct_asa + massa_nerv_asa + massa_entel_asa + massa_bf_asa + massa_tar_asa
         ) * 1.2102
-        if asa.b > 3.0:
+        if b_asa > 3.0:
             massa_asa += 100.0
-        massa_ailerons = float(np.polyval(coefs_ail, asa.s))
+        massa_ailerons = float(np.polyval(_COEFS_AIL, s_asa))
     else:
         # Biplane (conf == 2)
-        massa_long_bip = asa.b * (70.0 / 2.2) * 2.0
+        massa_long_bip = b_asa * (70.0 / 2.2) * 2.0
         massa_asa = (
             massa_long_bip
             + 2.0 * massa_ct_asa
@@ -482,9 +508,9 @@ def compute_empty_weight_pv(
             + 2.0 * massa_bf_asa
             + 2.0 * massa_tar_asa
         ) * 1.4411
-        if asa.b > 3.0:
+        if b_asa > 3.0:
             massa_asa += 200.0
-        massa_ailerons = float(np.polyval(coefs_ail, 2.0 * asa.s))
+        massa_ailerons = float(np.polyval(_COEFS_AIL, 2.0 * s_asa))
 
     massa_sh = (
         massa_long_sh + massa_ct_sh + massa_nerv_sh + massa_entel_sh + massa_bf_sh + massa_tar_sh
@@ -526,6 +552,82 @@ def compute_empty_weight_pv(
         + fixed_avionics_and_hardware
     )
     return float(pv_grams / 1000.0)
+
+
+def compute_empty_weight_pv(
+    asa: LiftingSurface, sh: LiftingSurface, x_sh_ba: float, conf: int = 1, gmp: int = 1
+) -> float:
+    """Component buildup Empty Weight model in kg (PV_AVIAO.m)."""
+    return compute_empty_weight_pv_from_scalars(
+        b_asa=asa.b,
+        cr_asa=asa.cr,
+        cp_asa=asa.cp,
+        pr_asa=asa.pr,
+        s_asa=asa.s,
+        b_sh=sh.b,
+        cr_sh=sh.cr,
+        cp_sh=sh.cp,
+        pr_sh=sh.pr,
+        s_sh=sh.s,
+        x_sh_ba=x_sh_ba,
+        conf=conf,
+        gmp=gmp,
+    )
+
+
+def compute_empty_weight_pv_batch(df: pd.DataFrame, gmp: int = 1) -> np.ndarray:
+    """Compute exact Empty Weight PV [kg] for each row of a DataFrame using `compute_empty_weight_pv_from_scalars`."""
+    b_asa_arr = df["b_asa"].to_numpy(dtype=float)
+    cr_asa_arr = df["cr_asa"].to_numpy(dtype=float)
+    afil_asa_arr = df["afil_asa"].to_numpy(dtype=float)
+    pr_asa_arr = df["pr_asa"].to_numpy(dtype=float)
+    b_sh_arr = df["b_sh"].to_numpy(dtype=float)
+    cr_sh_arr = df["cr_sh"].to_numpy(dtype=float)
+    afil_sh_arr = df["afil_sh"].to_numpy(dtype=float)
+    pr_sh_arr = df["pr_sh"].to_numpy(dtype=float)
+    x_sh_ba_arr = df["x_sh_ba"].to_numpy(dtype=float)
+    is_biplane_arr = (df["architecture"] == "biplane").to_numpy()
+
+    s_asa_arr = df["s_asa"].to_numpy(dtype=float) if "s_asa" in df.columns else None
+    s_sh_arr = df["s_sh"].to_numpy(dtype=float) if "s_sh" in df.columns else None
+
+    out = np.empty(len(df), dtype=float)
+    for i in range(len(df)):
+        b_asa = float(b_asa_arr[i])
+        cr_asa = float(cr_asa_arr[i])
+        cp_asa = cr_asa * float(afil_asa_arr[i])
+        pr_asa = float(pr_asa_arr[i])
+        # Compute single-wing area matching `compute_geometry` (spreadsheets may store total biplane area in s_asa)
+        s_asa_single = pr_asa * b_asa * cr_asa + (1.0 - pr_asa) * ((cr_asa + cp_asa) / 2.0) * b_asa
+        if s_asa_arr is not None and np.isfinite(s_asa_arr[i]) and not is_biplane_arr[i]:
+            s_asa_use = float(s_asa_arr[i])
+        else:
+            s_asa_use = s_asa_single
+
+        b_sh = float(b_sh_arr[i])
+        cr_sh = float(cr_sh_arr[i])
+        cp_sh = cr_sh * float(afil_sh_arr[i])
+        pr_sh = float(pr_sh_arr[i])
+        s_sh_single = pr_sh * b_sh * cr_sh + (1.0 - pr_sh) * ((cr_sh + cp_sh) / 2.0) * b_sh
+        s_sh_use = float(s_sh_arr[i]) if (s_sh_arr is not None and np.isfinite(s_sh_arr[i])) else s_sh_single
+
+        conf = 2 if is_biplane_arr[i] else 1
+        out[i] = compute_empty_weight_pv_from_scalars(
+            b_asa=b_asa,
+            cr_asa=cr_asa,
+            cp_asa=cp_asa,
+            pr_asa=pr_asa,
+            s_asa=s_asa_use,
+            b_sh=b_sh,
+            cr_sh=cr_sh,
+            cp_sh=cp_sh,
+            pr_sh=pr_sh,
+            s_sh=s_sh_use,
+            x_sh_ba=float(x_sh_ba_arr[i]),
+            conf=conf,
+            gmp=gmp,
+        )
+    return out
 
 
 def coef_curva_xf(state: SurfaceAeroState, aoa_deg: float, v: float) -> tuple[float, float, float]:
@@ -635,7 +737,6 @@ def _trimado_desemp(
 
         _, cd_asa2, _ = coef_curva_xf(asa.voo, aoa, v)
         _, cd_sh2, _ = coef_curva_xf(sh.voo, prof, v)
-        d_total = cd_asa2 * q * asa.s + sh.n_eff * cd_sh2 * q * sh.s
         mt_curr = (cd_asa2 * q * asa.s * h_asa + sh.n_eff * cd_sh2 * q * sh.s * h_emp) + m_sup + m_l - tra_x * h_tra + tra_z * x_tra
 
         if abs(mt_curr) < precisao or abs(abs(mt_curr) - abs(mt_prev)) < 1e-3 or abs(mt_curr) > 1e9:
@@ -1006,39 +1107,27 @@ def run_simulation(inp: AircraftInput) -> SimulationResult:
     ee = cp / max(pv, 1e-6)
     p_voo = compute_flight_score_pvoo(cp, pv, asa.b, n_surfaces=n_surfaces)
 
-    top_wing_z = (inp.z_asa + gap) if is_biplane else inp.z_asa
-    h_total = float(max(tra_pos[2] + 0.5 * helc, top_wing_z, sh.pos[2]))
+    h_total = compute_h_total(
+        z_asa=inp.z_asa,
+        z_sh=sh.pos[2],
+        is_biplane=is_biplane,
+        gap=gap,
+        gmp=inp.gmp,
+    )
 
-    # Constraints (MDO__FUNCAO_OBJETIVO.m lines 83-96 & Table 4.4)
-    g_vec = [
-        4.1 - asa.ar,
-        0.0 - cm_0,
-        0.0 + cm_a,
-        0.02 - me,
-        -0.9 + h_total,
-        -4.0 + asa.b,
-        4.1 - sh.ar,
-    ]
-    rp = 1e-6
-    penalty = float((1.0 / rp) * sum(max(0.0, g_i) ** 2 for g_i in g_vec))
-
-    violated: list[str] = []
-    if asa.ar < 4.1:
-        violated.append("REQ-AEROD-001 (AR_ASA < 4.1)")
-    if sh.ar < 4.1:
-        violated.append("REQ-AEROD-001 (AR_SH < 4.1)")
-    if cm_0 < 0.0:
-        violated.append("REQ-ESTC-015 (CM_0 < 0)")
-    if cm_a >= 0.0:
-        violated.append("REQ-ESTC-012 (CM_A >= 0)")
-    if me < 0.02:
-        violated.append("REQ-ESTC-012 (ME < 0.02)")
-    if h_total > 0.9:
-        violated.append("REQ-SYS-005 (H_TOTAL > 0.9 m)")
-    if asa.b > 4.0:
-        violated.append("REQ-SYS-001 (b_ASA > 4.0 m)")
-    if corrida["X_DEC"] > 55.0:
-        violated.append("REQ-ADES-002 (X_DEC > 55 m)")
+    # Constraints (Table 4.4 / MDO__FUNCAO_OBJETIVO.m)
+    penalty, is_feasible, violated = evaluate_constraints(
+        ar_asa=asa.ar,
+        ar_sh=sh.ar,
+        cm_0=cm_0,
+        cm_a=cm_a,
+        me=me,
+        h_total=h_total,
+        b_asa=asa.b,
+        x_dec=corrida["X_DEC"],
+        mtow=mtow,
+        pv=pv,
+    )
 
     _, cd_cruise, _ = coef_curva_xf(asa.voo, 2.0, 13.0)
     total_s_wing = (2.0 * asa.s) if is_biplane else asa.s
@@ -1056,7 +1145,7 @@ def run_simulation(inp: AircraftInput) -> SimulationResult:
             b_asa=round(asa.b, 4),
             x_dec=round(corrida["X_DEC"], 3),
             penalty=round(penalty, 3),
-            is_feasible=(len(violated) == 0 and mtow > pv + 1.0),
+            is_feasible=is_feasible,
             violated_constraints=violated,
         ),
         outputs=SimulationOutputs(
